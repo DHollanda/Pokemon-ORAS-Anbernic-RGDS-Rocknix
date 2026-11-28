@@ -1,2 +1,2 @@
-# Pokemon-ORAS-Anbernic-RGDS-Rocknix
-Pokémon Omega Ruby/Alpha Sapphire port for the Anbernic RG DS w/ Rocknix installed.
+# Pokemon-OR-Anbernic-RGDS-Rocknix
+Pokémon Omega Ruby port for the Anbernic RG DS w/ Rocknix installed.
