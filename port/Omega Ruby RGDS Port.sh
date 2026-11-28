@@ -67,8 +67,22 @@ restaura_modo() {
     for c in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do echo "$CPU_GOV_ANTES" > $c/scaling_governor 2>/dev/null; done
   fi
 }
-trap restaura_modo EXIT
-trap 'restaura_modo; kill $P 2>/dev/null; exit 0' INT TERM HUP
+trap 'restaura_modo; restaura_teclado' EXIT
+trap 'restaura_modo; restaura_teclado; kill $P 2>/dev/null; exit 0' INT TERM HUP
+
+# O teclado virtual do ROCKNIX (wvkbd) aparece por cima da tela de baixo quando ela é tocada com o botão de função
+# apertado, e não some com os sinais de esconder. O jogo não usa esse teclado (tem o próprio, na tela de baixo): ele
+# fica fechado enquanto o jogo roda e volta, escondido, ao sair. Para manter o teclado do sistema: TECLADO_SISTEMA=1.
+TECLADO_SISTEMA=0
+TECLADO_PID=""
+if [ "$TECLADO_SISTEMA" != 1 ]; then
+  TECLADO_PID=$(pgrep -f "^/bin/bash /usr/bin/rocknix-touchscreen-keyboard" | head -1)
+  [ -n "$TECLADO_PID" ] && kill -STOP $TECLADO_PID 2>/dev/null  # (o laço que reabre o teclado espera)
+  killall wvkbd-mobintl 2>/dev/null
+fi
+restaura_teclado() {
+  [ -n "$TECLADO_PID" ] && kill -CONT $TECLADO_PID 2>/dev/null
+}
 
 # Limite de memória: passando de 1500 MB, guarda_memoria.sh fecha só o jogo, antes de o aparelho travar.
 ./oras data/oras &
