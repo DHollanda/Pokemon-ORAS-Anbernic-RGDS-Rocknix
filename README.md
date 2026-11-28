@@ -36,9 +36,11 @@ e rodar bem no RG DS (GPU Mali-G52, duas telas de 640×480, CPU RK3568).
 - ~15 GB livres e conexão com a internet.
 
 **Jogo**
-- Um dump **descriptografado** (`.3ds` / `.cci`) do **seu** cartucho de *Pokémon Omega Ruby*, **versão americana
-  (EUA), Rev 2** (ID `000400000011C400`). Ele pode ser feito num 3DS com homebrew usando o GodMode9 (opção de dump
-  de cartucho descriptografado). Outras regiões e revisões não foram testadas.
+- A ROM do **seu** cartucho de *Pokémon Omega Ruby* **obrigatoriamente no formato `.3ds`, descriptografada**, da
+  **versão americana (EUA), Rev 2** (ID `000400000011C400`). Ela pode ser feita num 3DS com homebrew usando o
+  GodMode9 (opção de dump de cartucho descriptografado, salvando como `.3ds`).
+  - **Não servem:** `.cia`, `.cxi`, ROMs criptografadas nem arquivos compactados (`.zip`, `.7z`): extraia antes.
+  - Outras regiões e revisões não foram testadas.
 
 ---
 
@@ -98,8 +100,8 @@ Rode os scripts em ordem:
 | 5 | `sh scripts/05_compilar.sh` | traduz o jogo para C e compila para o RG DS | 15–25 min |
 | 6 | `sh scripts/06_instalar.sh IP_DO_RGDS` | envia o porte (~1,8 GB) e cria o atalho | 5–60 min (depende do Wi-Fi) |
 
-> No WSL, os arquivos do Windows ficam em `/mnt/c/...`. Por exemplo, `C:\Users\Maria\Downloads\jogo.3ds` vira
-> `/mnt/c/Users/Maria/Downloads/jogo.3ds`.
+> **A ROM precisa ser `.3ds`** (descriptografada). No WSL, os arquivos do Windows ficam em `/mnt/c/...`. Por exemplo,
+> `C:\Users\Maria\Downloads\jogo.3ds` vira `/mnt/c/Users/Maria/Downloads/jogo.3ds`.
 
 ### 6. Jogar
 

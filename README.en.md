@@ -36,9 +36,11 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
 - ~15 GB free and an internet connection.
 
 **Game**
-- A **decrypted** dump (`.3ds` / `.cci`) of **your own** *Pokémon Omega Ruby* cartridge, **US version, Rev 2**
-  (ID `000400000011C400`). You can make one on a 3DS with homebrew using GodMode9 (decrypted cartridge dump). Other
-  regions and revisions have not been tested.
+- A ROM of **your own** *Pokémon Omega Ruby* cartridge, **which must be a decrypted `.3ds` file**, from the **US
+  version, Rev 2** (ID `000400000011C400`). You can make one on a 3DS with homebrew using GodMode9 (decrypted
+  cartridge dump, saved as `.3ds`).
+  - **Not supported:** `.cia`, `.cxi`, encrypted ROMs, or compressed archives (`.zip`, `.7z`): extract them first.
+  - Other regions and revisions have not been tested.
 
 ---
 
@@ -99,8 +101,8 @@ Run the scripts in order:
 | 5 | `sh scripts/05_compilar.sh` | translates the game to C and builds it for the RG DS | 15–25 min |
 | 6 | `sh scripts/06_instalar.sh RGDS_IP` | sends the port (~1.8 GB) and creates the shortcut | 5–60 min (depends on Wi-Fi) |
 
-> In WSL, Windows files are under `/mnt/c/...`. For example, `C:\Users\Maria\Downloads\game.3ds` becomes
-> `/mnt/c/Users/Maria/Downloads/game.3ds`.
+> **The ROM must be a `.3ds` file** (decrypted). In WSL, Windows files are under `/mnt/c/...`. For example,
+> `C:\Users\Maria\Downloads\game.3ds` becomes `/mnt/c/Users/Maria/Downloads/game.3ds`.
 
 ### 6. Play
 

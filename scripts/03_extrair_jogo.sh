@@ -6,6 +6,10 @@ set -e
 WORK=${ORAS_WORK:-/root/oras-rgds}
 DUMP=$1
 [ -f "$DUMP" ] || { echo "uso: sh 03_extrair_jogo.sh <arquivo .3ds do seu cartucho>"; exit 1; }
+case "$DUMP" in
+  *.3ds|*.3DS) ;;
+  *) echo "A ROM precisa ser um arquivo .3ds descriptografado (não .cia, .cxi, .zip ou .7z)."; exit 1 ;;
+esac
 cd "$WORK/3dsrecomp"
 python3 tools/extract.py "$DUMP" data/oras --no-unpack
 ls -la data/oras
