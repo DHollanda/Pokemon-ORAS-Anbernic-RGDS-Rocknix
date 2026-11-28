@@ -85,7 +85,7 @@ password.
 
 ```sh
 cd /root
-git clone https://github.com/Cordeirox2010/Pokemon-OR-Anbernic-RGDS-Rocknix.git
+git clone https://github.com/DHollanda/Pokemon-OR-Anbernic-RGDS-Rocknix.git
 cd Pokemon-OR-Anbernic-RGDS-Rocknix
 ```
 

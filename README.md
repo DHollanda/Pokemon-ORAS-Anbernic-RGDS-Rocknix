@@ -84,7 +84,7 @@ A senha root padrão do ROCKNIX é `rocknix`. Depois disso, os scripts acessam o
 
 ```sh
 cd /root
-git clone https://github.com/Cordeirox2010/Pokemon-OR-Anbernic-RGDS-Rocknix.git
+git clone https://github.com/DHollanda/Pokemon-OR-Anbernic-RGDS-Rocknix.git
 cd Pokemon-OR-Anbernic-RGDS-Rocknix
 ```
 
