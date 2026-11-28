@@ -17,7 +17,8 @@ ls -la data/oras
 if sha1sum data/oras/code.bin | grep -q "^f0a007360be0e6ea096bb0518cef52c93cf4e165"; then
   echo "Dump reconhecido: Pokémon Omega Ruby (EUA, Rev 2)."
 else
-  echo "AVISO: este dump não é o Omega Ruby EUA Rev 2. Outras versões podem não funcionar (a proteção"
+  echo "AVISO: esta ROM não é o Omega Ruby USA Rev 2, a única versão suportada. Outras regiões e revisões não"
+  echo "são suportadas e podem não funcionar (a proteção"
   echo "RECOMP_LOOP_BREAK do atalho usa endereços desta versão: apague essa linha do atalho se usar outra)."
 fi
 mkdir -p games/000400000011c400

@@ -40,7 +40,8 @@ e rodar bem no RG DS (GPU Mali-G52, duas telas de 640×480, CPU RK3568).
   **versão americana (EUA), Rev 2** (ID `000400000011C400`). Ela pode ser feita num 3DS com homebrew usando o
   GodMode9 (opção de dump de cartucho descriptografado, salvando como `.3ds`).
   - **Não servem:** `.cia`, `.cxi`, ROMs criptografadas nem arquivos compactados (`.zip`, `.7z`): extraia antes.
-  - Outras regiões e revisões não foram testadas.
+  - **Somente a versão americana (USA) Rev 2 é suportada.** Versões de outras regiões (Europa, Japão, Coreia) e
+    outras revisões não são suportadas: o script de extração avisa se a ROM não for a USA Rev 2.
 
 ---
 

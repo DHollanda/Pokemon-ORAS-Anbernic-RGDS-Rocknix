@@ -40,7 +40,8 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
   version, Rev 2** (ID `000400000011C400`). You can make one on a 3DS with homebrew using GodMode9 (decrypted
   cartridge dump, saved as `.3ds`).
   - **Not supported:** `.cia`, `.cxi`, encrypted ROMs, or compressed archives (`.zip`, `.7z`): extract them first.
-  - Other regions and revisions have not been tested.
+  - **Only the US (USA) version, Rev 2, is supported.** Other regions (Europe, Japan, Korea) and other revisions are
+    not supported: the extraction script warns if the ROM is not USA Rev 2.
 
 ---
 
