@@ -1,8 +1,9 @@
 # Pokémon Omega Ruby — RG DS Port (ROCKNIX)
 
+**Português** | [English](README.en.md)
+
 Porte **nativo** de *Pokémon Omega Ruby* para o **Anbernic RG DS** com **ROCKNIX**, com as duas telas, toque, som e
 controles.
-*Native port of Pokémon Omega Ruby for the Anbernic RG DS running ROCKNIX (Portuguese guide below).*
 
 Não é um emulador: o código do jogo é traduzido para código nativo ARM64 pelo
 [3dsrecomp](https://github.com/nathsou/3dsrecomp), e este repositório traz as adaptações que fazem isso funcionar

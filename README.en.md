@@ -1,0 +1,194 @@
+# Pokémon Omega Ruby — RG DS Port (ROCKNIX)
+
+[Português](README.md) | **English**
+
+A **native** port of *Pokémon Omega Ruby* for the **Anbernic RG DS** running **ROCKNIX**, with both screens, touch,
+sound and controls.
+
+This is not an emulator: the game's code is translated to native ARM64 code by
+[3dsrecomp](https://github.com/nathsou/3dsrecomp). This repository provides the changes that make it work, and run
+well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
+
+> **This repository contains no game files.** You need your own *Pokémon Omega Ruby* cartridge and a dump you made of
+> it yourself. Do not distribute dumps, compiled executables or any files generated from the game.
+
+---
+
+## Highlights
+
+| | |
+|---|---|
+| **Performance** | 30 FPS at the original 3DS speed in towns and routes; battles and heavy scenes assisted by frame skipping + frame generation |
+| **Two screens** | top screen on the top panel, bottom screen (with touch) on the bottom panel |
+| **Frame generation** | the port's own: fills skipped frames with motion-interpolated images, at a steady 30 images/s |
+| **3DS speed** | the game logic runs at 30 FPS even when not every frame is drawn |
+| **Native vertex programs (AOT)** | the game's vertex programs are translated to native code as you play (step 7) |
+| **Stability** | memory guard, safe settings writes, and protection against a rare sound-queue freeze |
+
+## Requirements
+
+**Device**
+- Anbernic **RG DS** with **ROCKNIX** installed (tested with the `next` build from 2026-10-01), connected to Wi-Fi.
+- ~2.5 GB free on the card (`/storage`).
+
+**Computer** (to build, once)
+- Windows 10/11 with **WSL 2**, or x86-64 Linux.
+- ~15 GB free and an internet connection.
+
+**Game**
+- A **decrypted** dump (`.3ds` / `.cci`) of **your own** *Pokémon Omega Ruby* cartridge, **US version, Rev 2**
+  (ID `000400000011C400`). You can make one on a 3DS with homebrew using GodMode9 (decrypted cartridge dump). Other
+  regions and revisions have not been tested.
+
+---
+
+## Installation
+
+The commands below run **as root in the WSL Ubuntu**. The scripts use the working folder `/root/oras-rgds`, which can
+be changed with the `ORAS_WORK` variable.
+
+### 1. Prepare the RG DS
+
+1. In ROCKNIX, open **Network Settings**, enable Wi-Fi and **SSH** (*Enable SSH*).
+2. Write down the device's **IP address** (shown in the network settings, e.g. `192.168.0.50`).
+
+### 2. Install Ubuntu in WSL (Windows)
+
+In PowerShell:
+
+```powershell
+wsl --install -d Ubuntu-24.04
+```
+
+Then open Ubuntu as root:
+
+```powershell
+wsl -d Ubuntu-24.04 -u root
+```
+
+### 3. Give the PC access to the RG DS (SSH key)
+
+In Ubuntu, replace `RGDS_IP` with the address you wrote down:
+
+```sh
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
+ssh-copy-id root@RGDS_IP
+```
+
+The default ROCKNIX root password is `rocknix`. After this, the scripts access the device without asking for a
+password.
+
+### 4. Get this repository
+
+```sh
+cd /root
+git clone https://github.com/Cordeirox2010/Pokemon-OR-Anbernic-RGDS-Rocknix.git
+cd Pokemon-OR-Anbernic-RGDS-Rocknix
+```
+
+### 5. Build and install
+
+Run the scripts in order:
+
+| Step | Command | What it does | Approx. time |
+|---|---|---|---|
+| 1 | `sh scripts/01_preparar_ambiente.sh` | compilers, 3dsrecomp, Vulkan, SDL 3 | 10–20 min |
+| 2 | `sh scripts/02_aplicar_patch.sh` | applies the port's changes to 3dsrecomp | seconds |
+| 3 | `sh scripts/03_extrair_jogo.sh "/mnt/c/Users/YOU/Downloads/Pokemon Omega Ruby.3ds"` | extracts **your** dump and the system archives | 2–5 min |
+| 4 | `sh scripts/04_preparar_rgds.sh RGDS_IP` | copies the RG DS libraries for cross-compilation | 1 min |
+| 5 | `sh scripts/05_compilar.sh` | translates the game to C and builds it for the RG DS | 15–25 min |
+| 6 | `sh scripts/06_instalar.sh RGDS_IP` | sends the port (~1.8 GB) and creates the shortcut | 5–60 min (depends on Wi-Fi) |
+
+> In WSL, Windows files are under `/mnt/c/...`. For example, `C:\Users\Maria\Downloads\game.3ds` becomes
+> `/mnt/c/Users/Maria/Downloads/game.3ds`.
+
+### 6. Play
+
+1. On the RG DS, refresh the game list (*Start → Game Settings → Update Gamelists*) or reboot the device.
+2. Open **Ports → Omega Ruby RGDS Port**.
+
+The first time, the game prepares visual effects as they appear, so there may be small hitches. They are cached and
+do not happen again.
+
+### 7. More performance (recommended)
+
+While you play, the port records the game's vertex programs that are not yet translated to native code. Every now and
+then, especially after visiting new places, battles and moves, run:
+
+```sh
+sh scripts/07_atualizar_aot.sh RGDS_IP
+```
+
+It fetches the recorded programs, translates them to native code, rebuilds and updates the executable on the device.
+Close and reopen the game to use the new version. Each round makes more of the game faster.
+
+---
+
+## Controls
+
+| RG DS | 3DS |
+|---|---|
+| Buttons, D-pad, analog stick | the same as on the 3DS (stick = Circle Pad) |
+| Bottom screen | touch screen |
+| **Select + Start** | port menu (saves, graphics, quit) |
+
+## Where files live
+
+| | Path on the RG DS |
+|---|---|
+| Port | `/storage/roms/ports/omega-ruby-rgds/` |
+| Saves and settings | `/storage/roms/ports/omega-ruby-rgds/save/000400000011c400/` |
+| Automatic save backups | `.../save/000400000011c400/backups/` |
+| Log (for troubleshooting) | `/storage/roms/ports/omega-ruby-rgds/log.txt` |
+| Shortcut | `/storage/roms/ports/Omega Ruby RGDS Port.sh` |
+
+## Settings (in the shortcut)
+
+The `Omega Ruby RGDS Port.sh` shortcut has its options commented. The main ones:
+
+| Variable | Effect |
+|---|---|
+| `GPU_FRAMESKIP=1` / `RECOMP_VBLANK_CATCHUP=1` / `RECOMP_FRAMEGEN=1` | 3DS speed and 30 images/s in heavy scenes. Delete the line to turn them off |
+| `RECOMP_FRAMEGEN_STRICT=0.055` | how uncertain a generated frame may be before it is replaced by a real one (lower = less distortion, less smooth) |
+| `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | analog stick sensitivity and dead zone |
+| `MODO_DESEMPENHO=1` | CPU and GPU at maximum clock while playing (restored on exit) |
+
+## Troubleshooting
+
+- **After quitting, the EmulationStation screen is black:** press any button.
+- **The game closes by itself:** check the end of `log.txt`. If it shows `guarda_memoria`, the game went over 1.5 GB of
+  RAM and was closed to protect the device.
+- **The shortcut does not show up:** refresh the game list or reboot the RG DS.
+- **The patch does not apply (step 2):** 3dsrecomp must be at commit `1649de2` with no other changes. Delete
+  `/root/oras-rgds/3dsrecomp` and run step 1 again.
+
+---
+
+## How it works
+
+1. **3dsrecomp** translates the game's ARM code (and its `.cro` modules) to C, compiled for ARM64. The 3DS services,
+   the PICA200 GPU and the DSP audio are reimplemented by its runtime.
+2. This repository's patch (`patch/rgds-port.patch`) adapts the runtime to the RG DS:
+   - **Vulkan on the Mali-G52** without *push descriptors*, *depth clamp* or *clip distances*, with screen images going
+     through the CPU;
+   - a **"Two displays"** layout for the two panels;
+   - **optimizations**:
+     - depth read as a texture on the GPU;
+     - vertices written straight into the batch;
+     - annotated screen clears, so memory is not checked every frame;
+     - vertex programs translated to C++ (AOT);
+   - **proportional frame skipping**, **no lost VBlanks** and **frame generation** (block-based motion estimation, on
+     its own thread) to keep the 3DS speed and smoothness;
+   - fixes: the "SD corrupted" warning on every boot, an empty `settings.ini` after powering off with the game open,
+     and protection against the infinite loop in the sound queue.
+
+## Credits and license
+
+- [3dsrecomp](https://github.com/nathsou/3dsrecomp) by nathsou: recompiler and runtime (EUPL-1.2).
+- [Azahar](https://github.com/azahar-emu/azahar): open-source replacements for the 3DS system archives.
+- The patch and the scripts in this repository are distributed under the **EUPL-1.2**, the same license as 3dsrecomp
+  (see `LICENSE.md`).
+
+*Pokémon* and *Pokémon Omega Ruby* are trademarks of Nintendo, Creatures Inc. and GAME FREAK inc. This project is not
+affiliated with them, contains none of their material, and is only meant for playing a copy of the game you legally
+own.
