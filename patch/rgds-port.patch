@@ -1,0 +1,2543 @@
+diff --git a/runtime/core.cpp b/runtime/core.cpp
+index ed3cc53..1acc91e 100644
+--- a/runtime/core.cpp
++++ b/runtime/core.cpp
+@@ -47,7 +47,9 @@ void rt_log(const char *fmt, ...) {
+ #ifdef RECOMP_PGO_GENERATE
+ extern "C" int __llvm_profile_write_file(void);
+ #endif
++namespace platform { void prof_dump(); }  // (platform_posix.cpp: RECOMP_PROF)
+ void rt_exit(int code) {
++    platform::prof_dump();
+ #ifdef RECOMP_PGO_GENERATE
+     __llvm_profile_write_file();  // (_exit skips the exit handler that writes it)
+ #endif
+diff --git a/runtime/framegen.h b/runtime/framegen.h
+new file mode 100755
+index 0000000..7046eae
+--- /dev/null
++++ b/runtime/framegen.h
+@@ -0,0 +1,268 @@
++// Geração de quadros (frame generation) para a tela de cima: entre dois quadros reais do jogo, um quadro
++// intermediário montado por estimativa de movimento (blocos de 16x16, busca em 1/4 da resolução e refinamento na
++// resolução cheia) e deslocamento de metade do movimento em cada um. Roda na thread de apresentação, na CPU, sobre a
++// imagem que já vem para a CPU (GPU_PRESENT_CPU). Código próprio do porte (RGDS Ports), não derivado de outro.
++//
++// Ritmo: quando chega um quadro real, o intermediário é mostrado na hora e o real cerca de meio período depois
++// (jogo a 20 FPS em 60 Hz: 40 imagens por segundo; a 30 FPS: 60). Custa ~meio período de atraso na imagem.
++// RECOMP_FRAMEGEN=1 liga; RECOMP_FRAMEGEN_DUMP=n grava os n primeiros trios (antes, meio, depois) em .ppm.
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace framegen {
++
++using u8 = uint8_t;
++using u32 = uint32_t;
++
++constexpr int kBlock = 16;   // bloco de movimento (pixels)
++constexpr int kCoarseR = 8;  // busca em 1/4 da resolução: +-8 (= +-32 pixels: correndo, a câmera anda muito)
++constexpr int kFineR = 4;    // refinamento na resolução cheia: +-4
++
++struct Frame {
++    std::vector<u32> px;
++    std::vector<u8> y;   // luma, resolução cheia
++    std::vector<u8> y4;  // luma, 1/4 da resolução
++    std::vector<u8> y8;  // luma, 1/8 da resolução (movimento da câmera)
++};
++
++struct State {
++    bool on = false;
++    bool sharp = true;  // (RECOMP_FRAMEGEN_SHARP=0: mistura dos dois quadros)
++    int w = 0, h = 0;
++    Frame a, b;               // quadro anterior (a) e atual (b)
++    std::vector<u32> mid;     // o intermediário
++    std::vector<int> vx, vy;  // movimento por bloco (a -> b), pixels
++    int gx = 0, gy = 0;       // o movimento dominante (a câmera): candidato de todos os blocos
++    std::vector<int> sad;
++    bool have_prev = false;
++    bool pending = false;     // b ainda não mostrado (o intermediário está na tela)
++    double last_t = 0, period = 0, due = 0;
++    unsigned long made = 0, skipped = 0, dumped = 0, dump_max = 0;
++    double ms_sum = 0;
++};
++
++inline u8 luma(u32 p) { return (u8)(((p & 255) * 77 + (p >> 8 & 255) * 150 + (p >> 16 & 255) * 29) >> 8); }
++inline u32 mix(u32 p, u32 q, float t) {  // p*(1-t) + q*t por canal
++    const u32 k = (u32)(t * 256.0f + 0.5f), j = 256 - k;
++    const u32 rb = (((p & 0x00ff00ffu) * j + (q & 0x00ff00ffu) * k) >> 8) & 0x00ff00ffu;
++    const u32 g = (((p >> 8 & 0x00ff00ffu) * j + (q >> 8 & 0x00ff00ffu) * k) >> 8) & 0x00ff00ffu;
++    return rb | g << 8;
++}
++inline u32 avg2(u32 p, u32 q) { return ((p & 0xfefefefeu) >> 1) + ((q & 0xfefefefeu) >> 1) + (p & q & 0x01010101u); }
++
++inline void load(Frame &f, const u32 *img, int w, int h, int pitch) {
++    f.px.resize((size_t)w * h);
++    f.y.resize((size_t)w * h);
++    for (int y = 0; y < h; y++) {
++        const u32 *s = img + (size_t)y * pitch;
++        u32 *d = &f.px[(size_t)y * w];
++        u8 *l = &f.y[(size_t)y * w];
++        for (int x = 0; x < w; x++) {
++            d[x] = s[x] | 0xff000000u;
++            l[x] = luma(s[x]);
++        }
++    }
++    const int w4 = w / 4, h4 = h / 4;
++    f.y4.resize((size_t)w4 * h4);
++    for (int y = 0; y < h4; y++)
++        for (int x = 0; x < w4; x++) {
++            const u8 *r0 = &f.y[(size_t)(4 * y + 1) * w + 4 * x], *r1 = r0 + 2 * w;
++            f.y4[(size_t)y * w4 + x] = (u8)((r0[1] + r0[3] + r1[1] + r1[3] + 2) >> 2);
++        }
++    const int w8 = w / 8, h8 = h / 8;
++    f.y8.resize((size_t)w8 * h8);
++    for (int y = 0; y < h8; y++)
++        for (int x = 0; x < w8; x++) {
++            const u8 *r0 = &f.y4[(size_t)(2 * y) * w4 + 2 * x], *r1 = r0 + w4;
++            f.y8[(size_t)y * w8 + x] = (u8)((r0[0] + r0[1] + r1[0] + r1[1] + 2) >> 2);
++        }
++}
++
++// diferença entre o bloco de a em (x0,y0) e o de b deslocado (dx,dy), amostrando a cada `step` (luma de largura w)
++inline int block_sad(const u8 *ya, const u8 *yb, int w, int x0, int y0, int dx, int dy, int n, int step) {
++    int s = 0;
++    for (int y = 0; y < n; y += step) {
++        const u8 *pa = ya + (size_t)(y0 + y) * w + x0;
++        const u8 *pb = yb + (size_t)(y0 + y + dy) * w + x0 + dx;
++        for (int x = 0; x < n; x += step) s += std::abs((int)pa[x] - (int)pb[x]);
++    }
++    return s;
++}
++
++// movimento por bloco de a para b; false: quadros diferentes demais (corte de cena), sem intermediário
++inline bool estimate(State &st) {
++    const int w = st.w, h = st.h, bw = w / kBlock, bh = h / kBlock, w4 = w / 4, h4 = h / 4;
++    st.vx.assign((size_t)bw * bh, 0);
++    st.vy.assign((size_t)bw * bh, 0);
++    st.sad.assign((size_t)bw * bh, 0);
++    long total = 0;
++    // o movimento da câmera: o deslocamento do quadro inteiro (miolo) que melhor encaixa, em 1/8 da resolução, até
++    // +-80 pixels (correndo, a câmera passa do alcance da busca por bloco); a busca de cada bloco parte dele
++    int c8x = 0, c8y = 0;
++    {
++        const int w8 = w / 8, h8 = h / 8, R = 10, m = R;
++        long bestc = -1;
++        for (int dy = -R; dy <= R; dy++)
++            for (int dx = -R; dx <= R; dx++) {
++                long sc = 0;
++                for (int y = m; y < h8 - m; y++) {
++                    const u8 *pa = &st.a.y8[(size_t)y * w8], *pb = &st.b.y8[(size_t)(y + dy) * w8 + dx];
++                    for (int x = m; x < w8 - m; x++) sc += std::abs((int)pa[x] - (int)pb[x]);
++                }
++                sc += (std::abs(dx) + std::abs(dy)) * 4;
++                if (bestc < 0 || sc < bestc) bestc = sc, c8x = dx, c8y = dy;
++            }
++    }
++    for (int by = 0; by < bh; by++)
++        for (int bx = 0; bx < bw; bx++) {
++            // 1/4 da resolução: bloco de 4x4
++            const int cx = bx * 4, cy = by * 4;
++            int best = block_sad(st.a.y4.data(), st.b.y4.data(), w4, cx, cy, 0, 0, 4, 1), bdx = 0, bdy = 0;
++            for (int dy = 2 * c8y - kCoarseR; dy <= 2 * c8y + kCoarseR; dy++) {
++                if (cy + dy < 0 || cy + dy + 4 > h4) continue;
++                for (int dx = 2 * c8x - kCoarseR; dx <= 2 * c8x + kCoarseR; dx++) {
++                    if ((!dx && !dy) || cx + dx < 0 || cx + dx + 4 > w4) continue;
++                    const int s = block_sad(st.a.y4.data(), st.b.y4.data(), w4, cx, cy, dx, dy, 4, 1) +
++                                  3 * (std::abs(dx - 2 * c8x) + std::abs(dy - 2 * c8y));  // (perto da câmera em áreas lisas)
++                    if (s < best) best = s, bdx = dx, bdy = dy;
++                }
++            }
++            // resolução cheia: +-3 em volta, bloco de 16x16 amostrado a cada 2 pixels (64 amostras)
++            const int x0 = bx * kBlock, y0 = by * kBlock;
++            int fx = bdx * 4, fy = bdy * 4;
++            int fbest = 1 << 30;
++            int zero = block_sad(st.a.y.data(), st.b.y.data(), w, x0, y0, 0, 0, kBlock, 2);
++            for (int dy = fy - kFineR; dy <= fy + kFineR; dy++) {
++                if (y0 + dy < 0 || y0 + dy + kBlock > h) continue;
++                for (int dx = fx - kFineR; dx <= fx + kFineR; dx++) {
++                    if (x0 + dx < 0 || x0 + dx + kBlock > w) continue;
++                    const int s = block_sad(st.a.y.data(), st.b.y.data(), w, x0, y0, dx, dy, kBlock, 2);
++                    if (s < fbest) fbest = s, st.vx[(size_t)by * bw + bx] = dx, st.vy[(size_t)by * bw + bx] = dy;
++                }
++            }
++            if (zero <= fbest + 64 || fbest == (1 << 30)) {  // parado (ou quase): sem deslocamento
++                st.vx[(size_t)by * bw + bx] = st.vy[(size_t)by * bw + bx] = 0;
++                fbest = zero;
++            }
++            st.sad[(size_t)by * bw + bx] = fbest;
++            total += fbest;
++        }
++    // mediana 3x3 dos vetores (tira vetores isolados errados)
++    std::vector<int> mx(st.vx), my(st.vy);
++    for (int by = 0; by < bh; by++)
++        for (int bx = 0; bx < bw; bx++) {
++            int xs[9], ys[9], n = 0;
++            for (int j = -1; j <= 1; j++)
++                for (int i = -1; i <= 1; i++) {
++                    const int X = std::clamp(bx + i, 0, bw - 1), Y = std::clamp(by + j, 0, bh - 1);
++                    xs[n] = mx[(size_t)Y * bw + X];
++                    ys[n++] = my[(size_t)Y * bw + X];
++                }
++            std::nth_element(xs, xs + 4, xs + 9);
++            std::nth_element(ys, ys + 4, ys + 9);
++            st.vx[(size_t)by * bw + bx] = xs[4];
++            st.vy[(size_t)by * bw + bx] = ys[4];
++        }
++    // o movimento dominante (mediana dos vetores dos blocos que se movem) e, para cada bloco, ele no lugar do seu
++    // vetor quando encaixa melhor: correndo, quase tudo anda junto com a câmera
++    {
++        std::vector<int> xs, ys;
++        for (size_t i = 0; i < st.vx.size(); i++)
++            if (st.vx[i] || st.vy[i]) xs.push_back(st.vx[i]), ys.push_back(st.vy[i]);
++        st.gx = st.gy = 0;
++        if (xs.size() * 3 >= st.vx.size()) {  // (a maior parte do quadro se move)
++            std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
++            std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
++            st.gx = xs[xs.size() / 2], st.gy = ys[ys.size() / 2];
++        }
++        if (st.gx || st.gy)
++            for (int by = 0; by < bh; by++)
++                for (int bx = 0; bx < bw; bx++) {
++                    const int x0 = bx * kBlock, y0 = by * kBlock;
++                    if (x0 + st.gx < 0 || y0 + st.gy < 0 || x0 + st.gx + kBlock > w || y0 + st.gy + kBlock > h) continue;
++                    const size_t k = (size_t)by * bw + bx;
++                    const int cur = block_sad(st.a.y.data(), st.b.y.data(), w, x0, y0, st.vx[k], st.vy[k], kBlock, 2);
++                    const int g = block_sad(st.a.y.data(), st.b.y.data(), w, x0, y0, st.gx, st.gy, kBlock, 2);
++                    if (g <= cur + 32) st.vx[k] = st.gx, st.vy[k] = st.gy;
++                }
++    }
++    // erro médio por amostra (64 por bloco): alto demais = outra cena
++    return total / std::max(1, bw * bh * 64) < 28;
++}
++
++// o quadro do meio: cada pixel m vem de a(m - t v) e b(m + (1 - t) v). O campo v é SUAVE: bilinear entre os centros
++// dos blocos, por ladrilho de 4x4 (deforma sem rasgar; vetores escolhidos por ladrilho criavam blocos quebrados).
++// Por ladrilho, só duas exceções ao campo: parado (texto e interface sobre um fundo que anda) e o movimento da câmera,
++// quando encaixam claramente melhor. Onde nada encaixa bem: só o quadro mais perto no tempo, sem misturar.
++// devolve a fração dos ladrilhos sem certeza (0 a 1): quem chama descarta o quadro quando ela é alta
++inline float build_mid(State &st, float t = 0.5f) {
++    const int w = st.w, h = st.h, bw = w / kBlock, bh = h / kBlock;
++    st.mid.resize((size_t)w * h);
++    const u32 *A = st.a.px.data(), *B = st.b.px.data();
++    const u8 *YA = st.a.y.data(), *YB = st.b.y.data();
++    auto tile_sad = [&](int tx, int ty, int ye, int xe, int vx, int vy, int limit) {
++        const int hax = (int)std::lround(vx * t), hay = (int)std::lround(vy * t), hbx = vx - hax, hby = vy - hay;
++        int s = 0;
++        for (int y = ty; y < ye && s < limit; y++) {
++            const int ya = std::clamp(y - hay, 0, h - 1), yb = std::clamp(y + hby, 0, h - 1);
++            for (int x = tx; x < xe; x++)
++                s += std::abs((int)YA[(size_t)ya * w + std::clamp(x - hax, 0, w - 1)] -
++                              (int)YB[(size_t)yb * w + std::clamp(x + hbx, 0, w - 1)]);
++        }
++        return s;
++    };
++    int n_tiles = 0, n_unsure = 0;
++    for (int ty = 0; ty < h; ty += 4)
++        for (int tx = 0; tx < w; tx += 4) {
++            // o campo suave no centro do ladrilho
++            const float fx = (tx + 2 - kBlock / 2) / (float)kBlock, fy = (ty + 2 - kBlock / 2) / (float)kBlock;
++            const int x0 = std::clamp((int)std::floor(fx), 0, bw - 1), y0 = std::clamp((int)std::floor(fy), 0, bh - 1);
++            const int x1 = std::min(x0 + 1, bw - 1), y1 = std::min(y0 + 1, bh - 1);
++            const float ax = std::clamp(fx - x0, 0.0f, 1.0f), ay = std::clamp(fy - y0, 0.0f, 1.0f);
++            auto lerp = [&](const std::vector<int> &v) {
++                const float a0 = v[(size_t)y0 * bw + x0] * (1 - ax) + v[(size_t)y0 * bw + x1] * ax;
++                const float a1 = v[(size_t)y1 * bw + x0] * (1 - ax) + v[(size_t)y1 * bw + x1] * ax;
++                return (int)std::lround(a0 * (1 - ay) + a1 * ay);
++            };
++            int bvx = lerp(st.vx), bvy = lerp(st.vy);
++            const int ye = std::min(ty + 4, h), xe = std::min(tx + 4, w);
++            int best = tile_sad(tx, ty, ye, xe, bvx, bvy, 1 << 30);
++            if (bvx || bvy) {  // parado, se encaixa claramente melhor
++                const int z = tile_sad(tx, ty, ye, xe, 0, 0, best);
++                if (z + 24 < best) best = z, bvx = bvy = 0;
++            }
++            if ((st.gx || st.gy) && (bvx != st.gx || bvy != st.gy)) {  // a câmera, idem
++                const int g = tile_sad(tx, ty, ye, xe, st.gx, st.gy, best);
++                if (g + 24 < best) best = g, bvx = st.gx, bvy = st.gy;
++            }
++            const int hax = (int)std::lround(bvx * t), hay = (int)std::lround(bvy * t), hbx = bvx - hax, hby = bvy - hay;
++            // sem certeza: só o quadro mais perto no tempo (deslocado), sem misturar (mistura vira fantasma)
++            const bool still = !bvx && !bvy;
++            const bool unsure = best > 16 * 14 && !still;
++            n_tiles++;
++            if (unsure) n_unsure++;
++            for (int y = ty; y < ye; y++) {
++                const int ya = std::clamp(y - hay, 0, h - 1), yb = std::clamp(y + hby, 0, h - 1);
++                u32 *d = &st.mid[(size_t)y * w];
++                for (int x = tx; x < xe; x++) {
++                    const int xa = std::clamp(x - hax, 0, w - 1), xb = std::clamp(x + hbx, 0, w - 1);
++                    const u32 p = A[(size_t)ya * w + xa], q = B[(size_t)yb * w + xb];
++                    // parado (texto, interface): a mistura dos dois no tempo t (letras e caixas surgem num esmaecer
++                    // suave, em vez de aos saltos)
++                    if (still) d[x] = t == 0.5f ? avg2(p, q) : mix(p, q, t);
++                    else if (unsure || std::abs((int)YA[(size_t)ya * w + xa] - (int)YB[(size_t)yb * w + xb]) > 48) d[x] = t < 0.5f ? p : q;
++                    // nítido (padrão): só o quadro mais perto no tempo, deslocado; misturar os dois, com o movimento
++                    // arredondado, deixava o quadro gerado mais mole que os reais (nítido-mole-nítido parece tremer)
++                    else d[x] = st.sharp ? (t < 0.5f ? p : q) : t == 0.5f ? avg2(p, q) : mix(p, q, t);
++                }
++            }
++        }
++    return n_tiles ? (float)n_unsure / n_tiles : 0.0f;
++}
++
++}  // namespace framegen
+diff --git a/runtime/frontend.cpp b/runtime/frontend.cpp
+index 729fe9d..0868b93 100644
+--- a/runtime/frontend.cpp
++++ b/runtime/frontend.cpp
+@@ -34,6 +34,11 @@
+ #include "settings.h"
+ #include "stacks.h"
+ #include "touch.h"
++#include "framegen.h"
++
++namespace gpu {
++u64 hash_mem(const u8 *p, size_t n);
++}
+ #include "uiview.h"
+ 
+ using namespace std::chrono;
+@@ -49,7 +54,9 @@ static SDL_Gamepad *pad;
+ static int scale = 2;
+ static u32 shot_frame = 0, shot_from = 0;  // RECOMP_SHOT every n frames, from RECOMP_SHOT_FROM
+ static u64 frame_count = 0;
+-static u64 game_frames = 0;  // new top-screen images (the game's frame rate)
++namespace platform { void prof_dump(); }
++static u64 game_frames = 0;
++static u64 real_frames = 0;  // (frame generation: the game's own images, for the counter)  // new top-screen images (the game's frame rate)
+ static std::atomic<bool> paused;  // the menu is open: no VBlank, no audio frames, no input
+ // Screen layouts (F2 or the menu): the logical canvas and where each screen goes on it (w 0: not shown)
+ struct ScreenLayout {
+@@ -65,13 +72,16 @@ static const ScreenLayout kBaseLayouts[] = {
+     {"Large top, small bottom", 560, 240, {0, 0, 400, 240}, {400, 120, 160, 120}},
+     {"Bottom screen only", 320, 240, {}, {0, 0, 320, 240}},
+     {"Stacked, bottom first", 400, 480, {0, 240, 400, 240}, {40, 0, 320, 240}},
++    // Anbernic RG DS (two 640x480 panels side by side under one 1280x480 window): top 1.6x on the left,
++    // bottom 2x on the right
++    {"Two displays", 800, 300, {0, 30, 400, 240}, {400, 0, 400, 300}},
+     // with touch controls only: reshaped to the window by update_touch_layout()
+     {"Fitted around the touch controls", 400, 480, {0, 0, 400, 240}, {40, 240, 320, 240}},
+ };
+ constexpr int kLayouts = sizeof kBaseLayouts / sizeof kBaseLayouts[0];
+ // as shown: with touch controls, each one reshaped to the window by update_touch_layout()
+ static ScreenLayout layouts[kLayouts] = {kBaseLayouts[0], kBaseLayouts[1], kBaseLayouts[2], kBaseLayouts[3],
+-                                         kBaseLayouts[4], kBaseLayouts[5], kBaseLayouts[6]};
++                                         kBaseLayouts[4], kBaseLayouts[5], kBaseLayouts[6], kBaseLayouts[7]};
+ constexpr int kTouchLayout = kLayouts - 1;
+ static int layout;
+ static bool touch_single;  // the touch layout shows one screen at a time (a wide window)
+@@ -619,11 +629,185 @@ static void update_screen_tex(SDL_Texture *t, const u32 *px, int w, int h, int p
+ // Uploads the screen image: the GPU backend's high-resolution one when it has it, else the guest framebuffer.
+ // (the high-resolution image is uploaded only when it is a new one; to a renderer on the GPU's device, as a copy on
+ // the GPU when it is shown as the backend made it)
++// ---- frame generation (framegen.h): the top screen's new image goes up as the frame between it and the last one,
++// itself about half a frame period later (upload_screen)
++static framegen::State fg = [] {
++    framegen::State s;
++    s.on = getenv("RECOMP_FRAMEGEN") && atoi(getenv("RECOMP_FRAMEGEN")) != 0;
++    s.dump_max = getenv("RECOMP_FRAMEGEN_DUMP") ? strtoul(getenv("RECOMP_FRAMEGEN_DUMP"), nullptr, 10) : 0;
++    if (s.on) LOG("frontend: frame generation on (top screen)\n");
++    return s;
++}();
++static double fg_now_ms() { return (double)SDL_GetTicksNS() * 1e-6; }
++// images waiting for the screen, in order: real ones, and made ones (ready once the worker finished their job)
++struct FgShow {
++    std::shared_ptr<std::vector<u32>> px;
++    unsigned long job;  // 0: a real image; else made by that job
++    double ready_at = 0;  // (RECOMP_FRAMEGEN_LEAD) not before: a constant delay, the made ones done by then
++};
++static std::deque<FgShow> fg_queue;
++static std::vector<std::shared_ptr<std::vector<u32>>> fg_pool;  // (buffers reused)
++static std::shared_ptr<std::vector<u32>> fg_buf(size_t n) {
++    for (auto &b : fg_pool)
++        if (b.use_count() == 1) {
++            b->resize(n);
++            return b;
++        }
++    fg_pool.push_back(std::make_shared<std::vector<u32>>(n));
++    return fg_pool.back();
++}
++// the worker: estimate once, then build_mid at each t into its image
++static std::mutex fg_mtx;
++static std::condition_variable fg_cv;
++static bool fg_job, fg_busy;
++static unsigned long fg_job_no;                    // the job asked for
++static std::atomic<unsigned long> fg_job_done{0};  // the last job finished
++static std::vector<std::pair<float, std::shared_ptr<std::vector<u32>>>> fg_targets;
++static double fg_ms_sum;
++static unsigned long fg_not_made;
++static unsigned long fg_strict;  // made images replaced by a real one (RECOMP_FRAMEGEN_STRICT)
++static double fg_lp;  // the game's frame time (ms), from the frames done between two drawn ones
++static const double fg_lead = getenv("RECOMP_FRAMEGEN_LEAD") ? atof(getenv("RECOMP_FRAMEGEN_LEAD")) : 25.0;
++static void fg_worker() {
++    for (;;) {
++        unsigned long job;
++        {
++            std::unique_lock<std::mutex> lk(fg_mtx);
++            fg_cv.wait(lk, [] { return fg_job; });
++            fg_job = false;
++            job = fg_job_no;
++        }
++        const double t0 = fg_now_ms();
++        if (framegen::estimate(fg)) {
++            static const float strict = getenv("RECOMP_FRAMEGEN_STRICT") ? (float)atof(getenv("RECOMP_FRAMEGEN_STRICT")) : 0.035f;
++            for (auto &[t, img] : fg_targets) {
++                const float bad = framegen::build_mid(fg, t);
++                if (bad > strict) {  // (too unsure: the real image nearest in time, no defects)
++                    *img = t < 0.5f ? fg.a.px : fg.b.px;
++                    fg_strict++;
++                } else {
++                    *img = fg.mid;
++                }
++            }
++            fg.made += fg_targets.size();
++            static const u64 dump_from = getenv("RECOMP_FRAMEGEN_DUMP_FROM") ? strtoull(getenv("RECOMP_FRAMEGEN_DUMP_FROM"), nullptr, 10) : 0;
++            if (fg.dumped < fg.dump_max && frame_count >= dump_from) {  // (RECOMP_FRAMEGEN_DUMP)
++                char n[64];
++                const unsigned long d = fg.dumped++;
++                snprintf(n, sizeof n, "fg_%03lu_0.ppm", d), write_ppm(n, fg.a.px.data(), fg.w, fg.h);
++                for (size_t i = 0; i < fg_targets.size(); i++)
++                    snprintf(n, sizeof n, "fg_%03lu_%zu.ppm", d, i + 1), write_ppm(n, fg_targets[i].second->data(), fg.w, fg.h);
++                snprintf(n, sizeof n, "fg_%03lu_9.ppm", d), write_ppm(n, fg.b.px.data(), fg.w, fg.h);
++            }
++        } else {
++            fg_not_made++;  // (another scene: the images stay copies of the earlier one)
++        }
++        fg_ms_sum += fg_now_ms() - t0;
++        {
++            std::lock_guard<std::mutex> lk(fg_mtx);
++            fg_busy = false;
++        }
++        fg_job_done = job;
++        fg_cv.notify_all();
++    }
++}
++// a new real image of the top screen
++static void fg_new_frame(SDL_Texture *tex, const u32 *img, int w, int h, int pitch) {
++    using namespace framegen;
++    static std::thread worker = std::thread(fg_worker);
++    {
++        std::unique_lock<std::mutex> lk(fg_mtx);  // (the last ones still being made: wait for them)
++        fg_cv.wait(lk, [] { return !fg_busy; });
++    }
++    const double now = fg_now_ms(), dt = now - fg.last_t;
++    fg.last_t = now;
++    static unsigned long last_done;
++    const unsigned long done = gpu::frames_done();
++    // the game's frames since the last image drawn (with GPU_FRAMESKIP; else from the time)
++    unsigned long k = done ? done - last_done : (unsigned long)std::lround(dt / 33.4);
++    last_done = done;
++    if (w != fg.w || h != fg.h) fg.w = w, fg.h = h, fg.have_prev = false;
++    std::swap(fg.a, fg.b);  // (the last image becomes the earlier one)
++    load(fg.b, img, w, h, pitch);
++    const bool had_prev = fg.have_prev;
++    fg.have_prev = true;
++    k = std::clamp(k, 1ul, 4ul);
++    // the game's own pace (ms a frame): the images go up at it, evenly (fg_present); 60 fps when it is ~16 ms
++    if (dt > 0 && dt < 200) fg_lp = fg_lp > 0 ? fg_lp * 0.85 + dt / k * 0.15 : dt / k;
++    // (a game at 60 fps for real, or after a pause or a load: at once; two images close together at 30 fps, from
++    // VBlanks delivered late, keep to the queue's pace)
++    const bool at60 = dt < 25 && (fg_lp <= 0 || fg_lp < 22);
++    if (at60 || dt > 200 || !had_prev || w < 64 || h < 64) {
++        fg_queue.clear();
++        update_screen_tex(tex, fg.b.px.data(), w, h, w);
++        game_frames++;  // (the FPS shown: images on the screen)
++        return;
++    }
++    fg.period = fg.period > 0 ? fg.period * 0.8 + dt * 0.2 : dt;
++    if (k > 1) {  // the frames not drawn: made between the two drawn ones
++        std::lock_guard<std::mutex> lk(fg_mtx);
++        fg_targets.clear();
++        const unsigned long job = ++fg_job_no;
++        for (unsigned long i = 1; i < k; i++) {
++            auto m = fg_buf((size_t)w * h);
++            *m = fg.a.px;  // (until made, or if it cannot be: the earlier image)
++            fg_targets.push_back({(float)i / k, m});
++            fg_queue.push_back({m, job, now + fg_lead});
++        }
++        fg_job = fg_busy = true;
++    }
++    fg_cv.notify_all();
++    auto r = fg_buf((size_t)w * h);
++    *r = fg.b.px;
++    fg_queue.push_back({r, 0, now + fg_lead});
++}
++// every presentation of the top screen: one image every 2 VBlanks (30 per second), the next in the queue once ready
++static void fg_present(SDL_Texture *tex) {
++    static unsigned long since = 99, presents, shown, gaps[5], last_made;
++    since++;
++    presents++;
++    while (fg_queue.size() > 4) fg_queue.pop_front();  // (the oldest: the delay does not grow)
++    // every 2 VBlanks (30 per second) when the game keeps up; else every 3 (20) or 4: an even pace looks smoother
++    // than 2 and 4 in turn
++    static unsigned long need = 2;
++    if (need == 2 && fg_lp > 42) need = 3;
++    else if (need == 3 && fg_lp < 36) need = 2;
++    else if (need == 3 && fg_lp > 60) need = 4;
++    else if (need == 4 && fg_lp < 54) need = 3;
++    if (since >= need && !fg_queue.empty()) {
++        const FgShow &f = fg_queue.front();
++        if (fg_now_ms() >= f.ready_at && (!f.job || fg_job_done.load() >= f.job || since >= need + 2)) {
++            update_screen_tex(tex, f.px->data(), fg.w, fg.h, fg.w);
++            fg_queue.pop_front();
++            gaps[std::min(since, 5ul) - 1]++;
++            since = 0;
++            shown++;
++            game_frames++;  // (the FPS shown: images on the screen)
++        }
++    }
++    if (presents % 600 == 0) {
++        LOG("frontend: top screen: %.1f images/s; 1/2/3/4/5+ vblanks apart: %lu/%lu/%lu/%lu/%lu; %lu made (%.1f ms "
++            "a pair), %lu pairs not made, %lu too unsure\n",
++            shown * 60.0 / 600, gaps[0], gaps[1], gaps[2], gaps[3], gaps[4], fg.made - last_made,
++            fg_ms_sum / std::max(1ul, fg.made - last_made), fg_not_made, fg_strict);
++        fg_strict = 0;
++        shown = 0;
++        for (auto &g : gaps) g = 0;
++        last_made = fg.made;
++        fg_ms_sum = 0;
++        fg_not_made = 0;
++    }
++}
++
+ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires, SDL_Texture *native, u32 *buf) {
+     u64 *shown = shown_ver;
+     kernel::FramebufferInfo f = kernel::gsp_framebuffer(screen);
+     int width = screen ? 320 : 400;
+     const u32 fb = f.valid ? mem::vaddr_to_paddr(f.addr_left) : 0;
++    if (fb && gpu::display_skipped(fb) && (hires.tex || native)) {  // (GPU_FRAMESKIP: a frame not drawn)
++        if (screen == 0 && fg.on && hires.tex) fg_present(hires.tex);
++        return hires.tex ? hires.tex : native;
++    }
+     const u64 ver = !fb ? 0 : gpu::use_display_image(fb, f.stride, screen ? 320 : 400, hires.tex ? shown[screen] : 0, [&](const gpu::ScreenImage &si) {
+         int pitch = si.pitch;
+         const u32 *img = screen == 1 ? bottom_stats(si.px, si.w, si.h, pitch) : si.px;
+@@ -655,13 +839,37 @@ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires,
+             hires.w = si.w;
+             hires.h = si.h;
+         }
+-        if (!hires.image || !si.copy_to(hires.image)) update_screen_tex(hires.tex, img, si.w, si.h, pitch);
++        if (!hires.image || !si.copy_to(hires.image)) {
++            if (screen == 0 && fg.on) fg_new_frame(hires.tex, img, si.w, si.h, pitch);
++            else update_screen_tex(hires.tex, img, si.w, si.h, pitch);
++        }
+     });
++    // frame generation: the made image, then the real one when its time has come
++    if (screen == 0 && fg.on && hires.tex) fg_present(hires.tex);
+     static u32 last_fb;
+-    if (screen == 0 && (ver ? ver != shown[0] : f.addr_left != last_fb)) game_frames++;  // a new image: the game's fps
++    if (screen == 0 && (ver ? ver != shown[0] : f.addr_left != last_fb)) {
++        real_frames++;  // (new images the game drew)
++        if (!fg.on) game_frames++;
++    }  // a new image: the game's fps
+     if (screen == 0) last_fb = f.addr_left;
+     shown[screen] = ver;
+     if (ver) return hires.tex;
++    // the same guest image as last time (a still bottom screen): nothing to convert or upload again
++    static u64 last_hash[2];
++    static bool last_ok[2];
++    static SDL_Texture *last_native[2];  // (a texture made again is empty: converted again)
++    if (last_native[screen] != native) last_ok[screen] = false, last_native[screen] = native;
++    if (!onescreen::active() && f.valid && f.addr_left) {
++        const u32 fmt = f.format & 7, bpp = fmt == 0 ? 4 : fmt == 1 ? 3 : 2;
++        const u32 stride = f.stride ? f.stride : 240 * bpp;
++        const u64 h = gpu::hash_mem(gptr(f.addr_left), (size_t)stride * width) ^ ((u64)f.addr_left << 20) ^
++                      ((u64)f.format << 8) ^ stride;
++        if (last_ok[screen] && h == last_hash[screen]) return native;
++        last_hash[screen] = h;
++        last_ok[screen] = true;
++    } else {
++        last_ok[screen] = false;
++    }
+     convert_fb(f, width, buf);
+     int pitch = width;
+     const u32 *pic = screen == 1 ? bottom_stats(buf, width, 240, pitch) : buf;  // (opaque: no alpha in guest memory)
+@@ -1487,7 +1695,18 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
+         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) buttons |= aiming ? BTN_R : BTN_ZL;
+         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) buttons |= aiming ? BTN_L : BTN_ZR;
+         int ax = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX), ay = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
+-        if (abs(ax) > 4000 || abs(ay) > 4000) {
++        // RECOMP_STICK_GAIN (radial gain, 1 = linear) and RECOMP_STICK_DEADZONE (0-32767): a stick that reaches
++        // the circle pad's edge sooner (handhelds' short sticks); without them, the old per-axis 4000 dead zone
++        static const float gain = getenv("RECOMP_STICK_GAIN") ? (float)atof(getenv("RECOMP_STICK_GAIN")) : 0.0f;
++        static const int dz = getenv("RECOMP_STICK_DEADZONE") ? atoi(getenv("RECOMP_STICK_DEADZONE")) : 4000;
++        if (gain > 0) {
++            const float r = std::hypot((float)ax, (float)ay);
++            if (r > dz) {
++                const float m = std::min(1.0f, r / 32767.0f * gain) * 156.0f / r;
++                cx = (s16)std::lround(ax * m);
++                cy = (s16)std::lround(-ay * m);
++            }
++        } else if (abs(ax) > dz || abs(ay) > dz) {
+             cx = (s16)(ax * 156 / 32767);
+             cy = (s16)(-ay * 156 / 32767);
+         }
+@@ -1657,6 +1876,14 @@ void frontend_run() {
+     }
+     std::thread(gpu_thread).detach();
+     auto frame = nanoseconds(16715000);  // 59.83 Hz (at 100% game speed)
++    // RECOMP_VBLANK_CATCHUP=1: VBlanks that come while the game is busy are kept (up to 2) and delivered as soon as
++    // it waits, so that a frame a little longer than two VBlanks does not lose a third one (the game's speed)
++    const int vb_mode = getenv("RECOMP_VBLANK_CATCHUP") ? atoi(getenv("RECOMP_VBLANK_CATCHUP")) : 0;
++    const bool vb_catchup = vb_mode != 0;
++    // (=2: a kept VBlank goes as soon as the game waits, even with GPU work queued: games that queue many command
++    // lists a frame, the title screen, never left the queue empty)
++    int vb_owed = 0;
++    unsigned long vb_late = 0;
+     auto next_vblank = steady_clock::now() + frame;
+     auto next_time = steady_clock::now();
+     u64 max_frames = 0;
+@@ -1667,6 +1894,17 @@ void frontend_run() {
+             det_frame_wait();
+         } else {
+             if (now < next_vblank) {
++                // (RECOMP_VBLANK_CATCHUP) a VBlank the busy game would have missed: as soon as it waits
++                if (vb_owed > 0 && !paused) {
++                    if (!kernel::guest_busy() && !kernel::gsp_gx_pending()) {
++                        kernel::gsp_vblank();
++                        vb_owed--;
++                        vb_late++;
++                    } else {
++                        std::this_thread::sleep_for(microseconds(250));
++                    }
++                    continue;
++                }
+                 std::this_thread::sleep_until(next_vblank);
+                 continue;
+             }
+@@ -1891,7 +2129,12 @@ void frontend_run() {
+                 std::lock_guard<std::mutex> lk(input_m);
+                 input_now = {b, cx, cy, touch, tx, ty, sx, sy};
+             }
+-            if (!paused) kernel::gsp_vblank();  // the game waits for VBlank, so it stops while the menu is open
++            if (!paused) {  // the game waits for VBlank, so it stops while the menu is open
++                if (vb_catchup && vb_owed < 2 && (kernel::guest_busy() || kernel::gsp_gx_pending())) vb_owed++;
++                else kernel::gsp_vblank();
++                if (vb_catchup && frame_count % 600 == 0)
++                    LOG("frontend: VBlank catch-up: %lu of the last 600 delivered late\n", vb_late), vb_late = 0;
++            }
+             profile::update();
+             uiview::keep_filling(renderer);
+             update_touch_layout();
+@@ -1933,9 +2176,14 @@ void frontend_run() {
+             constexpr u64 kFramesPerSecond = 60;  // (deterministic mode: the shared page's clock once a second)
+             if (det ? frame_count % kFramesPerSecond == 0 : now >= next_time) {
+                 update_shared_page_time();
++                static int prof_s;
++                if (++prof_s % 20 == 0) platform::prof_dump();  // (RECOMP_PROF: the samples so far, every 20 s)
+                 next_time = now + seconds(1);
+                 static u64 last_game_frames;
+                 menu::set_fps((float)(game_frames - last_game_frames));
++                static u64 last_real_frames;
++                menu::set_fps_real(fg.on ? (float)(real_frames - last_real_frames) : -1.0f);
++                last_real_frames = real_frames;
+                 last_game_frames = game_frames;
+                 static u64 last_frames, last_lists, last_ns, last_xfers;
+                 static int sec;
+diff --git a/runtime/gpu/fsgen.cpp b/runtime/gpu/fsgen.cpp
+index 32c1d5d..bed5826 100644
+--- a/runtime/gpu/fsgen.cpp
++++ b/runtime/gpu/fsgen.cpp
+@@ -397,6 +397,7 @@ void glsl_resources(Gen &g, const DrawState &ds, const FsOptions &o, bool fetch)
+         }
+     if (cube)
+         for (int f = 1; f < 6; f++) g.f("layout(set = 0, binding = %d) uniform texture2D f%d;\n", 8 + f, f);
++    if (o.clip_in_fs) g.f("layout(location = 6) in float v_uclip;\n");
+     if (fetch)
+         g.f(o.samples > 1 ? "layout(input_attachment_index = 0, set = 0, binding = 14) uniform subpassInputMS dst_in;\n"
+                           : "layout(input_attachment_index = 0, set = 0, binding = 14) uniform subpassInput dst_in;\n");
+@@ -407,6 +408,8 @@ void glsl_main(Gen &g, bool fdep, bool fetch, const FsOptions &o) {
+     g.f("void main() {\n"
+         "    vin.pos = gl_FragCoord; vin.color = v_color; vin.tc01 = v_tc01; vin.tc2w = v_tc2w;\n"
+         "    vin.quat = v_quat; vin.view = v_view; vin.zw = v_zw;\n");
++    if (o.clip_in_fs)
++        g.f("    if (v_zw.x > 1e-8 || v_zw.x + v_zw.y < -1e-8 || v_zw.y < 0.00001 - 1e-8 || v_uclip < 0.0) discard;\n");
+     if (fetch) g.f(o.samples > 1 ? "    dstc = subpassLoad(dst_in, gl_SampleID);\n" : "    dstc = subpassLoad(dst_in);\n");
+     g.f("    const FOut o = fs_main();\n    o_color = o.c;\n");
+     if (fdep) g.f("    gl_FragDepth = o.d;\n");
+diff --git a/runtime/gpu/fsgen.h b/runtime/gpu/fsgen.h
+index cb551d1..35a828f 100644
+--- a/runtime/gpu/fsgen.h
++++ b/runtime/gpu/fsgen.h
+@@ -26,6 +26,7 @@ struct FsOptions {
+     ShaderLang lang = ShaderLang::MSL;
+     bool hw_logic_op = false;  // the blender does logic ops (Vulkan's logicOp; Metal has none)
+     u32 samples = 1;           // (GLSL) multisampled targets: the destination read per sample
++    bool clip_in_fs = false;   // (GLSL) no clip distances: discard by the PICA clip planes (v_zw, v_uclip)
+ };
+ // the fragment shader: Metal's fs_main, or (GLSL) a Vulkan fragment shader. Its resources in GLSL (set 0): the
+ // Uni block at binding 0, the LUT and fog LUT buffers at 1 and 2, textures t0-t2 at 3-5 with samplers s0-s2 at
+diff --git a/runtime/gpu/gpu.cpp b/runtime/gpu/gpu.cpp
+index 7c40e83..4586dae 100644
+--- a/runtime/gpu/gpu.cpp
++++ b/runtime/gpu/gpu.cpp
+@@ -474,6 +474,8 @@ void handle_special(u32 id, u32 value) {
+     case R::DRAW:
+     case R::DRAW_INDEXED:
+         if (g_trace) LOG("gpu trace: draw%s n=%u\n", id == R::DRAW_INDEXED ? " indexed" : "", regs[R::NUM_VERTICES]);
++        // (a skipped frame: computed by the game, not drawn; the bottom screen's target still is)
++        if (frameskip_now() && (g.regs[R::COLOR_ADDR] & 0x0fffffff) * 8 != frameskip_bottom_rt()) break;
+         vtx_draw(id == R::DRAW_INDEXED);
+         break;
+     case R::GS + R::SH_BOOL:
+@@ -578,9 +580,11 @@ void process_command_list(u32 paddr, u32 size_bytes) {
+     g.ds_version = 0;
+     static const double hitch_ms = getenv("GPU_HITCH_MS") ? atof(getenv("GPU_HITCH_MS")) : 0;
+     const double t0 = g_stats || hitch_ms ? now_ms() : 0;
++    const auto fs_t0 = std::chrono::steady_clock::now();
+     cmd_run(paddr, size_bytes);
+     raster_end_list();
+     hw_end_list();
++    frameskip_note_work(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fs_t0).count());
+     if (hitch_ms) {
+         // command lists that took long enough to delay a frame (GPU_HITCH_MS=<threshold>)
+         static double worst = 0;
+diff --git a/runtime/gpu/hwshared.cpp b/runtime/gpu/hwshared.cpp
+index f762ad1..f5a9ae7 100644
+--- a/runtime/gpu/hwshared.cpp
++++ b/runtime/gpu/hwshared.cpp
+@@ -84,12 +84,67 @@ size_t uniform_bytes(const MBatch &mb) {
+     return n;
+ }
+ 
++// ---- memory_fill's notes: sync_target knows a target was just cleared without hashing and comparing it
++namespace {
++struct FillNote {
++    u32 start, len, n;
++    u8 pat[4];
++};
++std::vector<FillNote> fill_notes;  // (GX thread)
++std::unordered_map<u64, u64> fill_hashes;  // (len, pattern) -> hash of a range of that pattern
++const bool fill_notes_on = !getenv("GPU_FILL_NOTES") || atoi(getenv("GPU_FILL_NOTES")) != 0;
++}  // namespace
++void note_fill(u32 start, u32 len, const u8 *pattern, u32 n) {
++    if (!fill_notes_on || !len) return;
++    FillNote f{start, len, n, {pattern[0], pattern[1], pattern[2], pattern[3]}};
++    fill_notes.push_back(f);
++    if (fill_notes.size() > 16) fill_notes.erase(fill_notes.begin());
++}
++void drop_fill_notes(u32 paddr, u32 size) {
++    if (fill_notes.empty()) return;
++    fill_notes.erase(std::remove_if(fill_notes.begin(), fill_notes.end(),
++                                    [&](const FillNote &f) { return paddr < f.start + f.len && f.start < paddr + size; }),
++                     fill_notes.end());
++}
++// a note covering exactly a target's bytes, pattern-aligned: the target was filled with one pattern since
++static const FillNote *fill_note_for(u32 addr, u32 bytes, u32 bpp) {
++    for (const FillNote &f : fill_notes)
++        if (f.start <= addr && addr + bytes <= f.start + f.len && (addr - f.start) % f.n == 0 && f.n == bpp) return &f;
++    return nullptr;
++}
++
+ LoadAction sync_target(TargetState &r) {
+     LoadAction la;
+     const u8 *p = pptr(r.addr);
+     if (!p) return la;
+     const u64 frame = g_frame.load(std::memory_order_relaxed);
+-    if (r.synced && r.checked == frame) return la;
++    // GPU_TRUST_RT=1: synced stays true until something marks it (a fill or transfer, or the game telling of a CPU
++    // write: guest_written): no hash of the whole target every frame
++    static const bool trust = getenv("GPU_TRUST_RT") && atoi(getenv("GPU_TRUST_RT")) != 0;
++    if (r.synced && (r.checked == frame || trust)) {
++        r.checked = frame;
++        return la;
++    }
++    // just cleared by memory_fill (a note still standing): the clear without hashing and comparing the target
++    if (const FillNote *f = fill_note_for(r.addr, rt_bytes(r), rt_bpp(r)); f && !r.synced) {
++        const u64 key = (u64)rt_bytes(r) << 32 ^ (u64)(f->pat[0] | f->pat[1] << 8 | f->pat[2] << 16 | (u32)f->pat[3] << 24) ^ f->n;
++        auto it = fill_hashes.find(key);
++        if (it == fill_hashes.end()) it = fill_hashes.emplace(key, hash_mem(p, rt_bytes(r))).first;
++        r.checked = frame;
++        r.hash = it->second;
++        r.synced = true;
++        if (r.own) return la;
++        r.gpu_newer = false;
++        la.clear = true;
++        if (!r.depth) {
++            la.color = decode_pixel(cbuf_to_pixfmt(r.fmt), p);
++        } else {
++            const u32 z = r.fmt == 0 ? (u32)(p[0] | p[1] << 8) : (u32)(p[0] | p[1] << 8 | p[2] << 16);
++            la.depth = (float)z * depth_quantum(r.fmt);
++            la.stencil = r.fmt == 3 ? p[3] : 0;
++        }
++        return la;
++    }
+     const u64 hv = hash_mem(p, rt_bytes(r));
+     r.checked = frame;
+     if (r.synced && hv == r.hash) return la;
+diff --git a/runtime/gpu/hwshared.h b/runtime/gpu/hwshared.h
+index 1ec67b9..b16b3dd 100644
+--- a/runtime/gpu/hwshared.h
++++ b/runtime/gpu/hwshared.h
+@@ -108,6 +108,7 @@ template <class T> void clear_overlapping(TargetList<T> &rts, const T &r) {
+ }
+ // guest memory written by a GPU operation: overlapping targets' GPU copies are no longer trusted
+ template <class T> void rts_overwritten(TargetList<T> &rts, u32 paddr, u32 size) {
++    drop_fill_notes(paddr, size);
+     for (auto &r : rts)
+         if (overlaps(r->addr, rt_bytes(*r), paddr, size)) r->synced = false;
+ }
+diff --git a/runtime/gpu/pica.h b/runtime/gpu/pica.h
+index 042c10c..10dd693 100644
+--- a/runtime/gpu/pica.h
++++ b/runtime/gpu/pica.h
+@@ -459,7 +459,7 @@ struct MBatch {
+     std::vector<u32> vids;
+     std::vector<GpuVsJob> jobs;
+     u32 gpu_verts = 0;
+-    std::vector<OutVertex> cverts;
++    std::vector<OutVertex, NoInitAlloc<OutVertex>> cverts;  // (not zeroed: the CPU-shaded vertices land here)
+     std::vector<u32> idx;
+     std::vector<MSeg> segs;
+     bool empty() const { return segs.empty(); }
+@@ -562,7 +562,11 @@ inline const void *hw_vs_kernel(const ShaderProgram *p, u32 entry, const ShaderS
+     return g_hw ? g_hw->vs_kernel(p, entry, s) : nullptr;
+ }
+ inline void hw_guest_read(u32 paddr, u32 size) { if (g_hw) g_hw->guest_read(paddr, size); }
++// memory_fill's notes (hwshared.cpp): a range just filled with one pattern, until anything else writes there
++void note_fill(u32 start, u32 len, const u8 *pattern, u32 n);
++void drop_fill_notes(u32 paddr, u32 size);
+ inline void hw_guest_written(u32 paddr, u32 size, bool definite = true) {
++    drop_fill_notes(paddr, size);
+     if (g_hw) g_hw->guest_written(paddr, size, definite);
+ }
+ inline void hw_guest_prewrite(u32 paddr, u32 size) { if (g_hw) g_hw->guest_prewrite(paddr, size); }
+@@ -651,6 +655,13 @@ u64 hash_bytes(const u8 *p, size_t n);
+ // hash_bytes, whose values key files in the shader caches). copy_hash copies n bytes and returns hash_mem(dst, n)
+ // without a second pass over dst.
+ u64 hash_mem(const u8 *p, size_t n);
++// (GPU_VS_AOT) the program translated to C++ for this entry and these bool/int uniforms, or null (with
++// GPU_VS_AOT_DUMP, its translation is appended to that file)
++typedef void (*VsAotFnP)(ShaderUnit &u);
++VsAotFnP vs_aot_get(const ShaderProgram *P, u32 entry, const bool *ub, const u8 (*iu)[4]);
++bool frameskip_now();  // (GPU_FRAMESKIP, GX thread) the frame being drawn is skipped: no draws, no fills
++void frameskip_note_work(double ms);  // (GPU_FRAMESKIP) GX time spent on the frame being drawn
++u32 frameskip_bottom_rt();  // (GPU_FRAMESKIP) the bottom screen's render target: drawn even in skipped frames
+ u64 copy_hash(u8 *dst, const u8 *src, size_t n);
+ 
+ // timing statistics (GPU_STATS=1)
+diff --git a/runtime/gpu/shader.cpp b/runtime/gpu/shader.cpp
+index 69f8098..53e1e4f 100644
+--- a/runtime/gpu/shader.cpp
++++ b/runtime/gpu/shader.cpp
+@@ -1,4 +1,12 @@
+ // PICA200 shader unit: program decoder (to a compact pre-resolved form) and interpreter.
++#include <cstring>
++#include <deque>
++#include <condition_variable>
++#include <thread>
++#include <string>
++#include <unordered_set>
++#include <mutex>
++#include "gpu/vs_aot_rt.h"
+ #include <unordered_map>
+ 
+ #include "gpu/pica.h"
+@@ -38,6 +46,8 @@ struct ShaderProgram {
+     std::vector<DInst> ins;
+     bool simd_ok = true;  // can run in the 4-wide SoA interpreter
+     u64 hash = 0;
++    std::vector<u32> raw_code, raw_swz;  // (GPU_VS_AOT_DUMP: the program as uploaded)
++    mutable int aot_used = -1;  // (aot_key) bools of IFU/CALLU/JMPU | ints of LOOP << 16, found once
+ };
+ 
+ static void set_swizzle(DInst &d, int k, u32 pat) {
+@@ -195,6 +205,8 @@ const ShaderProgram *shader_get_program(ShaderSetup &s) {
+         }
+         it = cache.emplace(h, std::unique_ptr<ShaderProgram>(shader_decode(s.code, s.code_size, s.swizzle))).first;
+         it->second->hash = h;
++        it->second->raw_code.assign(s.code, s.code + s.code_size);
++        it->second->raw_swz.assign(s.swizzle, s.swizzle + s.swizzle_size);
+     }
+     s.prog = it->second.get();
+     s.dirty = false;
+@@ -1238,4 +1250,470 @@ std::string shader_glsl_spec(const ShaderProgram *P, u32 entry, u32 b, const u8
+     return kernel_spec(P, entry, "main", b, iu, true);
+ }
+ 
++// ---------------------------------------------------------------- vertex programs as C++ (GPU_VS_AOT)
++namespace {
++// the interpreter's operations as C++ on the ShaderUnit (vs_aot_rt.h): same arithmetic, same order
++struct CppW {
++    const ShaderProgram *P;
++    std::string o;
++    char b[512];
++    template <class... A> void f(const char *fmt, A... a) {
++        snprintf(b, sizeof b, fmt, a...);
++        o += b;
++    }
++    u64 used[3] = {0, 0, 0}, written[3] = {0, 0, 0};  // registers kept in locals: inputs/temps 0-31, outputs
++    static int slot(u32 i) { return i < REG_UNI ? (int)i : i >= REG_OUT && i < REG_OUT + 16 ? 32 + (int)(i - REG_OUT) : -1; }
++    std::string R(u32 i) {
++        const int k = slot(i);
++        if (k < 0) return "AR(" + std::to_string(i) + ")";
++        used[k >> 6] |= 1ull << (k & 63);
++        return "r" + std::to_string(i);
++    }
++    std::string src(const DInst &I, int k) {
++        static const char *an[4] = {"0", "u.addr[0]", "u.addr[1]", "u.addr[2]"};
++        std::string r;
++        if (I.rel == k) r = "aot::rel(u, " + std::to_string((int)I.src[k] - (int)REG_UNI) + ", " + an[I.aidx] + ")";
++        else r = R(I.src[k]);
++        const u8 *s = I.sel[k];
++        if (!(s[0] == 0 && s[1] == 1 && s[2] == 2 && s[3] == 3)) {
++            snprintf(b, sizeof b, "__builtin_shufflevector(%s, %s, %d, %d, %d, %d)", r.c_str(), r.c_str(), s[0], s[1], s[2], s[3]);
++            r = b;
++        }
++        const u4 n = I.neg[k];
++        if (n[0] | n[1] | n[2] | n[3]) {
++            snprintf(b, sizeof b, "aot::neg(%s, %uu, %uu, %uu, %uu)", r.c_str(), n[0], n[1], n[2], n[3]);
++            r = b;
++        }
++        return r;
++    }
++    void write(const DInst &I, const std::string &e) {
++        const i4 m = I.mask;
++        if (!(m[0] | m[1] | m[2] | m[3])) return;
++        const std::string d = R(I.dst);  // (vertex programs: output bank 0)
++        if (slot(I.dst) >= 0) written[slot(I.dst) >> 6] |= 1ull << (slot(I.dst) & 63);
++        if (m[0] && m[1] && m[2] && m[3]) o += "    " + d + " = " + e + ";\n";
++        else f("    aot::wmask(%s, %s, %d, %d, %d, %d);\n", d.c_str(), e.c_str(), m[0] ? 1 : 0, m[1] ? 1 : 0, m[2] ? 1 : 0, m[3] ? 1 : 0);
++    }
++    std::string cond(const DInst &I) {
++        const std::string x = I.refx ? "u.cond[0]" : "!u.cond[0]", y = I.refy ? "u.cond[1]" : "!u.cond[1]";
++        switch (I.fop) {
++        case 0: return "(" + x + " || " + y + ")";
++        case 1: return "(" + x + " && " + y + ")";
++        case 2: return "(" + x + ")";
++        default: return "(" + y + ")";
++        }
++    }
++    bool op(const DInst &I) {
++        switch (I.op) {
++        case OP_ADD: write(I, "(" + src(I, 0) + " + " + src(I, 1) + ")"); break;
++        case OP_MUL: write(I, "aot::pmul(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
++        case OP_MAD:
++            o += "    { const aot::f4 a_ = " + src(I, 0) + ", b_ = " + src(I, 1) + ", c_ = " + src(I, 2) + ";\n";
++            write(I, "(aot::pmul(a_, b_) + c_)");
++            o += "    }\n";
++            break;
++        case OP_MOV: write(I, src(I, 0)); break;
++        case OP_DP3: write(I, "aot::dp(" + src(I, 0) + ", " + src(I, 1) + ", 3)"); break;
++        case OP_DP4: write(I, "aot::dp(" + src(I, 0) + ", " + src(I, 1) + ", 4)"); break;
++        case OP_DPH: write(I, "aot::dph(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
++        case OP_DST: write(I, "aot::dst(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
++        case OP_EX2: write(I, "aot::splat(exp2f((" + src(I, 0) + ")[0]))"); break;
++        case OP_LG2: write(I, "aot::splat(log2f((" + src(I, 0) + ")[0]))"); break;
++        case OP_RCP: write(I, "aot::splat(1.0f / (" + src(I, 0) + ")[0])"); break;
++        case OP_RSQ: write(I, "aot::splat(1.0f / sqrtf((" + src(I, 0) + ")[0]))"); break;
++        case OP_FLR: write(I, "aot::flr(" + src(I, 0) + ")"); break;
++        case OP_MAX: write(I, "aot::vmax(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
++        case OP_MIN: write(I, "aot::vmin(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
++        case OP_SGE: write(I, "aot::sge(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
++        case OP_SLT: write(I, "aot::slt(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
++        case OP_LITP:
++            o += "    { const aot::f4 a_ = " + src(I, 0) + ";\n";
++            o += "      const float x_ = a_[0] > 0 ? a_[0] : 0, y_ = a_[1] > 0 ? a_[1] : 0;\n";
++            o += "      const float w_ = a_[3] < -127.9961f ? -127.9961f : a_[3] > 127.9961f ? 127.9961f : a_[3];\n";
++            o += "      u.cond[0] = a_[0] > 0; u.cond[1] = a_[3] > 0;\n";
++            write(I, "((aot::f4){x_, y_, a_[2], w_})");
++            o += "    }\n";
++            break;
++        case OP_MOVA:
++            o += "    { const aot::f4 a_ = " + src(I, 0) + ";";
++            if (I.mask[0]) o += " u.addr[0] = aot::to_s32(a_[0]);";
++            if (I.mask[1]) o += " u.addr[1] = aot::to_s32(a_[1]);";
++            o += " }\n";
++            break;
++        case OP_CMP:
++            o += "    { const aot::f4 a_ = " + src(I, 0) + ", b_ = " + src(I, 1) + ";";
++            f(" u.cond[0] = aot::cmp(%d, a_[0], b_[0], u.cond[0]); u.cond[1] = aot::cmp(%d, a_[1], b_[1], u.cond[1]); }\n",
++              I.cmpx, I.cmpy);
++            break;
++        case OP_NOP: break;
++        default: return false;
++        }
++        return true;
++    }
++};
++
++// the flow of SpecGen (above, for GPU kernels) on CppW: uniform-dependent branches resolved, the rest if/for
++struct CppSpec {
++    CppW &w;
++    const ShaderProgram *P;
++    u32 n, b;
++    const u8 (*iu)[4];
++    int loops = 0, ifs = 0, calls = 0, counter = 0;
++    bool fail = false;
++    std::vector<u32> ends;
++    bool enter(u32 x) {
++        for (u32 a : ends)
++            if (a == x) return false;
++        ends.push_back(x);
++        return true;
++    }
++    static bool plain(const DInst &I) { return I.op <= OP_MAD || I.op == OP_NOP; }
++    bool ends_plain(u32 s, u32 e) {
++        return e <= s || (e - 1 < n && (plain(P->ins[e - 1]) || P->ins[e - 1].op == OP_END));
++    }
++    bool block(u32 s, u32 e, bool in_loop, int inc) {
++        u32 i = s;
++        while (i < e && !fail) {
++            if (w.o.size() > 400000) {
++                fail = true;
++                break;
++            }
++            if (i >= n) {
++                w.o += "    goto end_;\n";
++                return false;
++            }
++            const DInst &I = P->ins[i];
++            if (w.op(I)) {
++                i++;
++                continue;
++            }
++            const u32 dst = I.fdst, num = I.fnum;
++            u32 cont = i + 1;
++            switch (I.op) {
++            case OP_END:
++                w.o += "    goto end_;\n";
++                return false;
++            case OP_BREAK:
++            case OP_BREAKC:
++                if (!loops) break;
++                if (!in_loop || ifs || calls) {
++                    fail = true;
++                    return false;
++                }
++                if (I.op == OP_BREAK) {
++                    w.f("    u.addr[2] += %d; break;\n", inc);
++                    return false;
++                }
++                w.o += "    if (" + w.cond(I) + ") { u.addr[2] += " + std::to_string(inc) + "; break; }\n";
++                break;
++            case OP_JMPU:
++            case OP_JMPC: {
++                if (dst <= i || dst >= e) {
++                    fail = true;
++                    return false;
++                }
++                if (I.op == OP_JMPU) {
++                    if (((b >> I.bid) & 1) == !(num & 1)) cont = dst;
++                    break;
++                }
++                w.o += "    if (" + w.cond(I) + ") {\n";
++                const bool r1 = block(dst, e, in_loop, inc);
++                w.o += "    } else {\n";
++                const bool r2 = block(i + 1, e, in_loop, inc);
++                w.o += "    }\n";
++                return r1 || r2;
++            }
++            case OP_CALL:
++            case OP_CALLC:
++            case OP_CALLU: {
++                if (num == 0 || dst + num == i + 1 || dst + num > n || calls >= 3 || !ends_plain(dst, dst + num)) {
++                    fail = true;
++                    return false;
++                }
++                if (I.op == OP_CALLU && !((b >> I.bid) & 1)) break;
++                const bool dyn = I.op == OP_CALLC;
++                if (!enter(dst + num)) {
++                    fail = true;
++                    return false;
++                }
++                if (dyn) w.o += "    if (" + w.cond(I) + ") {\n";
++                calls++;
++                block(dst, dst + num, false, 0);
++                calls--;
++                ends.pop_back();
++                if (dyn) w.o += "    }\n";
++                if (cont == e) {
++                    fail = true;
++                    return false;
++                }
++                break;
++            }
++            case OP_IFU:
++            case OP_IFC: {
++                if (dst < i + 1 || dst + num > e || ifs >= 7 || !ends_plain(i + 1, dst) || !ends_plain(dst, dst + num)) {
++                    fail = true;
++                    return false;
++                }
++                cont = dst + num;
++                const bool taken = I.op == OP_IFC || ((b >> I.bid) & 1);
++                if (taken && !enter(dst)) {
++                    fail = true;
++                    return false;
++                }
++                ifs++;
++                if (I.op == OP_IFU) {
++                    if (taken) block(i + 1, dst, false, 0);
++                    else block(dst, dst + num, false, 0);
++                } else {
++                    w.o += "    if (" + w.cond(I) + ") {\n";
++                    block(i + 1, dst, false, 0);
++                    if (num) {
++                        w.o += "    } else {\n";
++                        ends.pop_back();
++                        block(dst, dst + num, false, 0);
++                        ends.push_back(dst);
++                    }
++                    w.o += "    }\n";
++                }
++                if (taken) ends.pop_back();
++                ifs--;
++                if (cont == e && cont != i + 1) {
++                    fail = true;
++                    return false;
++                }
++                break;
++            }
++            case OP_LOOP: {
++                if (dst < i + 1 || dst + 1 > e || loops >= 3 || !(plain(P->ins[dst]) || P->ins[dst].op == OP_BREAKC)) {
++                    fail = true;
++                    return false;
++                }
++                if (!enter(dst + 1)) {
++                    fail = true;
++                    return false;
++                }
++                const u8 *l = iu[I.iid];
++                const int k = counter++;
++                w.f("    u.addr[2] = %d;\n    for (u32 it%d = 0; it%d < %uu; it%d++) {\n", l[1], k, k, l[0] + 1u, k);
++                loops++;
++                const int saved_ifs = ifs, saved_calls = calls;
++                ifs = calls = 0;
++                block(i + 1, dst + 1, true, l[2]);
++                ifs = saved_ifs;
++                calls = saved_calls;
++                loops--;
++                ends.pop_back();
++                w.f("    u.addr[2] += %d;\n    }\n", l[2]);
++                if (loops) w.f("    u.addr[2] = %d;\n", l[1]);
++                cont = dst + 1;
++                if (cont == e) {
++                    fail = true;
++                    return false;
++                }
++                break;
++            }
++            default:
++                fail = true;
++                return false;
++            }
++            i = cont;
++        }
++        return !fail;
++    }
++};
++
++// the uniforms a program's flow depends on (bools of IFU/CALLU/JMPU, ints of LOOP): the key only takes those
++u64 aot_key(const ShaderProgram *P, u32 entry, const bool *ub, const u8 (*iu)[4]) {
++    if (P->aot_used < 0) {
++        u32 ub0 = 0, ui0 = 0;
++        for (const DInst &I : P->ins) {
++            if (I.op == OP_IFU || I.op == OP_CALLU || I.op == OP_JMPU) ub0 |= 1u << I.bid;
++            if (I.op == OP_LOOP) ui0 |= 1u << I.iid;
++        }
++        P->aot_used = (int)(ub0 | ui0 << 16);
++    }
++    const u32 used_b = (u32)P->aot_used & 0xffff, used_i = (u32)P->aot_used >> 16;
++    u32 bm = 0;
++    for (int i = 0; i < 16; i++)
++        if (ub[i]) bm |= 1u << i;
++    u64 h = P->hash * 0x9E3779B97F4A7C15ull ^ ((u64)entry << 1) ^ ((u64)(bm & used_b) << 20);
++    for (int i = 0; i < 4; i++)
++        if (used_i & (1u << i)) h = h * 1099511628211ull ^ (iu[i][0] | iu[i][1] << 8 | iu[i][2] << 16 | (u32)i << 24);
++    return h;
++}
++
++// the C++ of one (program, entry, bools, ints): a raw line (the program as uploaded, for RECOMP_AOT_REGEN), the key
++// line and the function; "" if the flow cannot be translated
++std::string aot_source(const ShaderProgram *P, u32 entry, u32 bm, const u8 (*iu)[4], u64 key) {
++    CppW w{P};
++    CppSpec g{w, P, (u32)P->ins.size(), bm, iu};
++    if (entry < P->ins.size() && g.block(entry, (u32)P->ins.size(), false, 0)) w.o += "    goto end_;\n";
++    if (g.fail) return "";
++    std::string o;
++    char b[160];
++    snprintf(b, sizeof b, "// vs_aot raw key=%016llx hash=%016llx entry=%u b=%04x iu=%02x%02x%02x%02x,%02x%02x%02x%02x,"
++             "%02x%02x%02x%02x,%02x%02x%02x%02x code=", (unsigned long long)key, (unsigned long long)P->hash, entry, bm,
++             iu[0][0], iu[0][1], iu[0][2], iu[0][3], iu[1][0], iu[1][1], iu[1][2], iu[1][3], iu[2][0], iu[2][1],
++             iu[2][2], iu[2][3], iu[3][0], iu[3][1], iu[3][2], iu[3][3]);
++    o += b;
++    for (u32 x : P->raw_code) snprintf(b, sizeof b, "%08x", x), o += b;
++    o += " swz=";
++    for (u32 x : P->raw_swz) snprintf(b, sizeof b, "%08x", x), o += b;
++    snprintf(b, sizeof b, "\n// vs_aot key=%016llx\nstatic void vs_aot_%016llx(ShaderUnit &u) {\n", (unsigned long long)key,
++             (unsigned long long)key);
++    o += b;
++    // the registers it uses, in locals (loaded first, the written ones stored back at the end)
++    for (int k = 0; k < 48; k++)
++        if (w.used[k >> 6] >> (k & 63) & 1) {
++            const u32 r = k < 32 ? (u32)k : REG_OUT + (u32)(k - 32);
++            snprintf(b, sizeof b, "    aot::f4 r%u = AR(%u);\n", r, r);
++            o += b;
++        }
++    o += w.o;
++    o += "end_:\n";
++    for (int k = 0; k < 48; k++)
++        if (w.written[k >> 6] >> (k & 63) & 1) {
++            const u32 r = k < 32 ? (u32)k : REG_OUT + (u32)(k - 32);
++            snprintf(b, sizeof b, "    AR(%u) = r%u;\n", r, r);
++            o += b;
++        }
++    o += "}\n";
++    return o;
++}
++
++// RECOMP_AOT_REGEN=in:out (at start-up, then exits): every raw line of a dump translated again with this generator
++const int aot_regen = [] {
++    const char *e = getenv("RECOMP_AOT_REGEN");
++    if (!e) return 0;
++    const std::string arg = e, in = arg.substr(0, arg.find(':')), out = arg.substr(arg.find(':') + 1);
++    FILE *f = fopen(in.c_str(), "r"), *o = fopen(out.c_str(), "w");
++    if (!f || !o) {
++        fprintf(stderr, "RECOMP_AOT_REGEN: cannot open %s or %s\n", in.c_str(), out.c_str());
++        exit(1);
++    }
++    std::string line;
++    int n = 0, bad = 0;
++    for (int c; (c = fgetc(f)) != EOF;) {
++        if (c != '\n') {
++            line += (char)c;
++            continue;
++        }
++        unsigned long long key, hash;
++        unsigned entry, bm;
++        char ius[64];
++        if (sscanf(line.c_str(), "// vs_aot raw key=%llx hash=%llx entry=%u b=%x iu=%63s", &key, &hash, &entry, &bm, ius) == 5) {
++            u8 iu[4][4];
++            for (int i = 0; i < 4; i++)
++                for (int j = 0; j < 4; j++) {
++                    unsigned v;
++                    sscanf(ius + i * 9 + j * 2, "%2x", &v);
++                    iu[i][j] = (u8)v;
++                }
++            const size_t pc = line.find(" code="), ps = line.find(" swz=");
++            std::vector<u32> code, swz(4096, 0);
++            for (size_t i = pc + 6; i + 8 <= ps; i += 8) code.push_back((u32)strtoul(line.substr(i, 8).c_str(), nullptr, 16));
++            for (size_t i = ps + 5, k = 0; i + 8 <= line.size() && k < 4096; i += 8, k++)
++                swz[k] = (u32)strtoul(line.substr(i, 8).c_str(), nullptr, 16);
++            ShaderProgram *P = shader_decode(code.data(), (u32)code.size(), swz.data());
++            P->hash = hash;
++            P->raw_code = code;
++            P->raw_swz.assign(swz.begin(), swz.begin() + (line.size() - ps - 5) / 8);
++            bool ub[16];
++            for (int i = 0; i < 16; i++) ub[i] = bm >> i & 1;
++            if (aot_key(P, entry, ub, iu) != key) fprintf(stderr, "RECOMP_AOT_REGEN: key %016llx differs\n", key);
++            const std::string src = aot_source(P, entry, bm, iu, key);
++            if (src.empty()) bad++;
++            else fwrite(src.data(), 1, src.size(), o), n++;
++            delete P;
++        }
++        line.clear();
++    }
++    fclose(f);
++    fclose(o);
++    fprintf(stderr, "RECOMP_AOT_REGEN: %d functions written to %s (%d not translatable)\n", n, out.c_str(), bad);
++    exit(0);
++}();
++}  // namespace
++
++VsAotFnP vs_aot_get(const ShaderProgram *P, u32 entry, const bool *ub, const u8 (*iu)[4]) {
++    static const bool on = !getenv("GPU_VS_AOT") || atoi(getenv("GPU_VS_AOT")) != 0;
++    static const char *dump = getenv("GPU_VS_AOT_DUMP");
++    if (!on || !P) return nullptr;
++    static std::mutex m;
++    static std::unordered_map<u64, VsAotFnP> table = [] {
++        std::unordered_map<u64, VsAotFnP> t;
++        if (!getenv("GPU_VS_AOT_REDUMP"))  // (=1: every program dumped again, as if none were translated)
++    for (u32 i = 0; i < vs_aot_count; i++) t[vs_aot_table[i].key] = vs_aot_table[i].fn;
++        LOG("gpu: %u vertex programs translated to C++ (GPU_VS_AOT)\n", vs_aot_count);
++        return t;
++    }();
++    static std::unordered_set<u64> dumped;
++    const u64 key = aot_key(P, entry, ub, iu);
++    std::lock_guard<std::mutex> lk(m);
++    auto it = table.find(key);
++    if (it != table.end()) return it->second;
++    if (dump && dumped.insert(key).second) {
++        static bool loaded = [] {  // (keys already in the dump file: not written again)
++            if (FILE *f = fopen(dump, "r")) {
++                char line[256];
++                unsigned long long k;
++                while (fgets(line, sizeof line, f))
++                    if (sscanf(line, "// vs_aot key=%llx", &k) == 1) dumped.insert(k);
++                fclose(f);
++            }
++            return true;
++        }();
++        (void)loaded;
++        u32 bm = 0;
++        for (int i = 0; i < 16; i++)
++            if (ub[i]) bm |= 1u << i;
++        // (translated and written on a thread of its own: the first time of an effect must not stall the GX thread)
++        struct Job {
++            std::vector<u32> code, swz;
++            u64 hash, key;
++            u32 entry, bm;
++            u8 iu[4][4];
++        };
++        static std::mutex jm;
++        static std::condition_variable jcv;
++        static std::deque<Job> jobs;
++        static std::thread writer([] {
++            for (;;) {
++                Job j;
++                {
++                    std::unique_lock<std::mutex> l(jm);
++                    jcv.wait(l, [] { return !jobs.empty(); });
++                    j = std::move(jobs.front());
++                    jobs.pop_front();
++                }
++                std::vector<u32> swz = j.swz;
++                swz.resize(4096, 0);
++                ShaderProgram *Q = shader_decode(j.code.data(), (u32)j.code.size(), swz.data());
++                Q->hash = j.hash;
++                Q->raw_code = j.code;
++                Q->raw_swz = j.swz;
++                const std::string src = aot_source(Q, j.entry, j.bm, j.iu, j.key);
++                delete Q;
++                if (!src.empty()) {
++                    if (FILE *f = fopen(getenv("GPU_VS_AOT_DUMP"), "a")) {
++                        fwrite(src.data(), 1, src.size(), f);
++                        fclose(f);
++                    }
++                } else {
++                    LOG("gpu: vertex program %016llx: not translatable (flow)\n", (unsigned long long)j.key);
++                }
++            }
++        });
++        {
++            Job j{P->raw_code, P->raw_swz, P->hash, key, entry, bm, {}};
++            memcpy(j.iu, iu, sizeof j.iu);
++            std::lock_guard<std::mutex> l(jm);
++            jobs.push_back(std::move(j));
++        }
++        jcv.notify_one();
++    }
++    table[key] = nullptr;  // (not translated in this build: asked once)
++    return nullptr;
++}
++
+ }  // namespace gpu
+diff --git a/runtime/gpu/transfer.cpp b/runtime/gpu/transfer.cpp
+index ab749c5..47e8cc6 100644
+--- a/runtime/gpu/transfer.cpp
++++ b/runtime/gpu/transfer.cpp
+@@ -1,7 +1,12 @@
+ // GX transfer engine: MemoryFill, DisplayTransfer and TextureCopy.
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <mutex>
+ #include <utility>
++#include <vector>
+ 
+ #include "gpu/pica.h"
+ 
+@@ -20,8 +25,90 @@ static void fill_pattern(u8 *s, u32 len, const u8 *pattern, u32 n) {
+     }
+ }
+ 
++// ---- frame skipping (GPU_FRAMESKIP): decided at each top-screen transfer for the frame that follows
++namespace {
++const int fs_mode = [] {
++    const char *e = getenv("GPU_FRAMESKIP");
++    return e ? atoi(e) : 0;
++}();
++bool fs_skip = false;  // (GX thread) the frame being drawn now is skipped
++const double fs_limit = [] {  // GPU_FRAMESKIP_MS: the average frame time (ms) above which frames are skipped
++    const char *e = getenv("GPU_FRAMESKIP_MS");
++    return e ? atof(e) : 24.0;
++}();
++double fs_last = 0, fs_avg = 0;
++double drawn = 0;  // (GX thread) average GX work of the frames drawn (ms)
++double fs_work = 0;  // (GX thread) this frame's command list time (ms)
++unsigned long fs_frames = 0, fs_skipped = 0;
++std::atomic<unsigned long> fs_done{0};
++std::mutex fs_mtx;
++std::vector<u32> fs_stale;  // framebuffers whose last image is from a skipped frame
++double fs_ms() {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++void fs_mark(u32 fb, bool stale) {
++    std::lock_guard<std::mutex> lk(fs_mtx);
++    auto it = std::find(fs_stale.begin(), fs_stale.end(), fb);
++    if (stale && it == fs_stale.end()) fs_stale.push_back(fb);
++    if (!stale && it != fs_stale.end()) fs_stale.erase(it);
++}
++// a frame ended (its top-screen transfer): skip the next one? never two in a row
++void fs_frame_end() {
++    const double now = fs_ms(), dt = now - fs_last;
++    fs_last = now;
++    if (dt > 0 && dt < 200) fs_avg = fs_avg > 0 ? fs_avg * 0.85 + dt * 0.15 : dt;
++    const bool was = fs_skip;
++    static int fs_run;  // skipped in a row
++    fs_run = was ? fs_run + 1 : 0;
++    fs_frames++;
++    fs_done++;
++    if (was) fs_skipped++;
++    if (fs_mode == 2) fs_skip = !was;
++    else if (fs_mode == 1) {
++        // by the time of the frames drawn (the skipped ones are quick: an average of all of them swung to and fro)
++        // the GX thread's work on each frame drawn (not the time between frames: after a skipped one, a drawn frame
++        // includes the wait for VBlank)
++        if (!was && fs_work > 0 && fs_work < 200) drawn = drawn > 0 ? drawn * 0.8 + fs_work * 0.2 : fs_work;
++        // the share of frames to skip so that the average fits in a 3DS frame (33.4 ms): a frame drawn costs
++        // C = GX work + the game's logic, a skipped one ~11 ms; spread out by an accumulator (1 in 7, 1 in 4, ...)
++        static const double logic = getenv("GPU_FRAMESKIP_LOGIC") ? atof(getenv("GPU_FRAMESKIP_LOGIC")) : 9.0;
++        const double C = drawn + logic, S = 11.0;
++        const double est = C > 34.0 ? std::min((C - 33.4) / (C - S), 2.0 / 3.0) : 0.0;
++        // and by the game's real pace (whatever is slow: the GPU, waits): below 30 fps the share climbs slowly,
++        // with room to spare it comes down
++        static double ctl;
++        if (dt > 100 || drawn < 15.0) ctl = 0;  // (a load, a menu: not the drawing)
++        else if (fs_avg > 34.5) ctl = std::min(ctl + 0.02 * (fs_avg - 33.6) / 33.4, 2.0 / 3.0);
++        else if (fs_avg < 33.9) ctl = std::max(ctl - 0.01, 0.0);
++        const double share = std::max(est, ctl);
++        static double acc;
++        acc += share;
++        fs_skip = false;
++        if (acc >= 1.0 && fs_run < (share > 0.5 ? 2 : 1)) fs_skip = true, acc -= 1.0;
++        if (acc > 2.0) acc = 2.0;  // (no debt piling up)
++        if (share == 0.0) acc = 0.0;
++    }
++    else fs_skip = false;
++    fs_work = 0;
++    if (fs_mode && fs_frames % 300 == 0)
++        LOG("gpu: frame skipping: %lu of the last 300 frames skipped, a frame every %.1f ms, GX %.1f ms a frame drawn\n", fs_skipped, fs_avg, drawn),
++            fs_skipped = 0;
++}
++}  // namespace
++bool frameskip_now() { return fs_skip; }
++void frameskip_note_work(double ms) { fs_work += ms; }
++static u32 fs_bottom = 0xffffffff;  // the bottom screen's render target (input of its transfer)
++u32 frameskip_bottom_rt() { return fs_bottom; }
++unsigned long frames_done() { return fs_done.load(); }
++bool display_skipped(u32 fb) {
++    if (!fs_mode) return false;
++    std::lock_guard<std::mutex> lk(fs_mtx);
++    return std::find(fs_stale.begin(), fs_stale.end(), fb) != fs_stale.end();
++}
++
+ void memory_fill(u32 start, u32 end, u32 value, u32 control) {
+     if (!(control & 1)) return;
++    if (fs_skip && !(start <= fs_bottom && fs_bottom < end)) return;  // (a skipped frame's clears, but the bottom screen's)
+     ensure_init();
+     u8 *s = pptr(start), *e = pptr(end - 1);
+     if (!s || !e || end <= start) {
+@@ -33,9 +120,11 @@ void memory_fill(u32 start, u32 end, u32 value, u32 control) {
+     hw_poll();
+     hw_guest_prewrite(start, len);
+     const u8 pattern[4] = {(u8)value, (u8)(value >> 8), (u8)(value >> 16), (u8)(value >> 24)};  // little-endian
+-    fill_pattern(s, len, pattern, control & 0x100 ? 3 : control & 0x200 ? 4 : 2);  // 24, 32 or 16-bit
++    const u32 pn = control & 0x100 ? 3 : control & 0x200 ? 4 : 2;
++    fill_pattern(s, len, pattern, pn);  // 24, 32 or 16-bit
+     texcache_invalidate(start, len);
+     hw_guest_written(start, len);
++    note_fill(start, len - len % pn, pattern, pn);  // (after: the write above drops older notes there)
+ }
+ 
+ namespace {
+@@ -173,6 +262,24 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+     const u32 in_w = in_dims & 0xffff, in_h = in_dims >> 16;
+     const u32 out_w0 = out_dims & 0xffff, out_h0 = out_dims >> 16;
+     if (!in_w || !in_h || !out_w0 || !out_h0) return;
++    // a screen's framebuffer (240 columns of 400 or 320 lines): the end of a frame for the top one
++    const bool screen_fb = out_w0 == 240 && (out_h0 == 400 || out_h0 == 320), top = screen_fb && out_h0 == 400;
++    // GPU_FRAMESKIP_BOTTOM=1: the bottom screen drawn and shown in every frame (off: it flickered in ORAS, its image
++    // is made from other targets that are still skipped)
++    static const bool keep_bottom = getenv("GPU_FRAMESKIP_BOTTOM") && atoi(getenv("GPU_FRAMESKIP_BOTTOM")) != 0;
++    if (fs_mode && screen_fb && !top && keep_bottom) fs_bottom = in_paddr;
++    if (fs_mode && screen_fb) {
++        if (fs_skip && (top || !keep_bottom)) {  // (not drawn: the screen keeps the last image drawn)
++            fs_mark(out_paddr, true);
++            if (top) fs_frame_end();
++            return;
++        }
++        fs_mark(out_paddr, false);
++    }
++    struct FrameEnd {
++        bool on;
++        ~FrameEnd() { if (on) fs_frame_end(); }
++    } frame_end{fs_mode && top};
+     const bool flip = flags & 1, crop = (flags >> 2) & 1;
+     const u32 in_fmt = (flags >> 8) & 7, out_fmt = (flags >> 12) & 7;
+     const u32 scaling = (flags >> 24) & 3;
+@@ -182,7 +289,10 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+     }
+     const u32 ibpp = pixel_bytes(in_fmt), obpp = pixel_bytes(out_fmt);
+     if (flip && crop) out_paddr += (in_w - out_w0) * (out_h0 - 1) * obpp;
+-    raster_flush_touching(in_paddr, in_w * in_h * ibpp);
++    // the rows the transfer reads (tiles of 8): a bigger declared input (the bottom screen's 512 rows) would
++    // otherwise reach the next render target and read it back from the GPU every frame
++    const u32 in_rows = std::min(in_h, (out_h0 + 7) & ~7u);
++    raster_flush_touching(in_paddr, in_w * in_rows * ibpp);
+     raster_flush_touching(out_paddr, out_w0 * out_h0 * obpp);
+     hw_poll();
+     const u8 *src = pptr(in_paddr);
+@@ -196,8 +306,8 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+     const u32 out_w = out_w0 >> hs, out_h = out_h0 >> vs;
+     // from a render target the GPU is still drawing: finished asynchronously
+     if (hw_defer_transfer(in_paddr, out_paddr, in_dims, out_dims, flags, out_w * out_h * obpp)) return;
+-    hw_guest_read(in_paddr, in_w * in_h * ibpp);
+-    const bool from_gpu = hw_gpu_made(in_paddr, in_w * in_h * ibpp);
++    hw_guest_read(in_paddr, in_w * in_rows * ibpp);
++    const bool from_gpu = hw_gpu_made(in_paddr, in_w * in_rows * ibpp);
+     hw_guest_prewrite(out_paddr, out_w * out_h * obpp);
+     transfer_convert(src, dst, in_dims, out_dims, flags);
+     texcache_invalidate(out_paddr, out_w * out_h * obpp);
+diff --git a/runtime/gpu/vertex.cpp b/runtime/gpu/vertex.cpp
+index 06172f8..20d0030 100644
+--- a/runtime/gpu/vertex.cpp
++++ b/runtime/gpu/vertex.cpp
+@@ -1,5 +1,6 @@
+ // Vertex loading, vertex shader invocation (parallel for batched draws), geometry shader pipeline
+ // and primitive assembly.
++#include <atomic>
+ #include <algorithm>
+ 
+ #include "gpu/pica.h"
+@@ -391,9 +392,12 @@ struct DrawJob {
+     bool b[16];
+     u8 iu[4][4];
+     V4 defaults[16];  // fixed vertex attributes at draw time
++    VsAotFnP aot = nullptr;  // (GPU_VS_AOT) the program translated to C++ for this draw
+     std::vector<u32> uniq;   // unique vertex ids to shade
+     std::vector<u32> tris;   // slot triples
+     std::vector<OutVertex> outv;
++    OutVertex *ov = nullptr;  // where shade_range writes: outv, or (GPU backend) the batch's cverts at base
++    u32 base = 0;
+     std::vector<SV> outsv;
+     std::vector<u32> outcode;
+     s32 pa_buf[2];           // slots that remain buffered in the primitive assembler (-1 none)
+@@ -430,6 +434,29 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
+     ShaderUnit &u = unit_for_job(tid, j);
+     V4 in[16], buf[16];
+     u32 k = begin;
++    if (j.aot) {  // the program as C++ (GPU_VS_AOT): one vertex at a time on the same unit as the interpreter
++        static const bool verify = getenv("GPU_VS_AOT_VERIFY") != nullptr;
++        static std::atomic<u32> bad{0};
++        for (; k < end; k++) {
++            load_vertex(j.L, j.uniq[k], in, j.defaults);
++            for (u32 a = 0; a <= j.in_maxi; a++) u.r[REG_IN + ((j.in_map >> (4 * a)) & 0xf)] = in[a];
++            if (verify) {
++                static thread_local ShaderUnit v;
++                v = u;
++                shader_run(j.prog, v, j.b, j.iu, j.entry);
++                j.aot(u);
++                if (memcmp(&v.r[REG_OUT], &u.r[REG_OUT], 16 * sizeof(V4)) && bad++ < 20)
++                    LOG("gpu: GPU_VS_AOT_VERIFY: program %016llx entry %u differs from the interpreter\n",
++                        (unsigned long long)shader_program_hash(j.prog), j.entry);
++            } else {
++                j.aot(u);
++            }
++            gather_outputs(u, j.outmask, buf);
++            map_vertex(j.m, buf, j.ov[k]);
++            if (!hw_active()) raster_prepare_vertex(*j.ds, j.ov[k], j.outsv[k], j.outcode[k]);
++        }
++        return;
++    }
+     if (shader_program_simd(j.prog)) {
+         ShaderUnit4 &u4 = *junits4[tid];
+         if (fresh) shader_unit4_reset(&u4);
+@@ -455,8 +482,8 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
+                 u32 o = 0;
+                 for (u32 r = 0; r < 16; r++)
+                     if (j.outmask & (1u << r)) buf[o++] = out4[l][r];
+-                map_vertex(j.m, buf, j.outv[k + l]);
+-                if (!hw_active()) raster_prepare_vertex(*j.ds, j.outv[k + l], j.outsv[k + l], j.outcode[k + l]);
++                map_vertex(j.m, buf, j.ov[k + l]);
++                if (!hw_active()) raster_prepare_vertex(*j.ds, j.ov[k + l], j.outsv[k + l], j.outcode[k + l]);
+             }
+         }
+     }
+@@ -465,8 +492,8 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
+         for (u32 a = 0; a <= j.in_maxi; a++) u.r[REG_IN + ((j.in_map >> (4 * a)) & 0xf)] = in[a];
+         shader_run(j.prog, u, j.b, j.iu, j.entry);
+         gather_outputs(u, j.outmask, buf);
+-        map_vertex(j.m, buf, j.outv[k]);
+-        if (!hw_active()) raster_prepare_vertex(*j.ds, j.outv[k], j.outsv[k], j.outcode[k]);
++        map_vertex(j.m, buf, j.ov[k]);
++        if (!hw_active()) raster_prepare_vertex(*j.ds, j.ov[k], j.outsv[k], j.outcode[k]);
+     }
+ }
+ 
+@@ -500,12 +527,24 @@ void vtx_finish_jobs() {
+     // vertex shading
+     constexpr u32 VCHUNK = 64, TCHUNK = 96;
+     shade_tasks.clear();
++    const bool hw = hw_active();
++    for (u32 ji = 0; ji < njobs; ji++) jobs[ji]->aot = vs_aot_get(jobs[ji]->prog, jobs[ji]->entry, jobs[ji]->b, jobs[ji]->iu);
++    if (hw) {  // the GPU backend: shaded straight into the batch's vertices
++        MBatch &mb = raster_mbatch();
++        size_t total = mb.cverts.size();
++        for (u32 ji = 0; ji < njobs; ji++) jobs[ji]->base = (u32)total, total += jobs[ji]->uniq.size();
++        mb.cverts.resize(total);
++        for (u32 ji = 0; ji < njobs; ji++) jobs[ji]->ov = mb.cverts.data() + jobs[ji]->base;
++    }
+     for (u32 ji = 0; ji < njobs; ji++) {
+         DrawJob &j = *jobs[ji];
+         const u32 nu = (u32)j.uniq.size();
+-        j.outv.resize(nu);
+-        j.outsv.resize(nu);
+-        j.outcode.resize(nu);
++        if (!hw) {
++            j.outv.resize(nu);
++            j.ov = j.outv.data();
++            j.outsv.resize(nu);
++            j.outcode.resize(nu);
++        }
+         for (u32 b = 0; b < nu; b += VCHUNK) shade_tasks.push_back({ji, b, std::min(nu, b + VCHUNK), {}});
+     }
+     parallel_for((u32)shade_tasks.size(), [&](u32 i, u32 tid) {
+@@ -517,7 +556,7 @@ void vtx_finish_jobs() {
+     auto jobs_done = [&] {
+         const DrawJob &last = *jobs[njobs - 1];
+         for (u32 k = 0; k < 2; k++)
+-            if (last.pa_buf[k] >= 0) g.pa.buf[k] = last.outv[last.pa_buf[k]];
++            if (last.pa_buf[k] >= 0) g.pa.buf[k] = last.ov[last.pa_buf[k]];
+         njobs = 0;
+         pending_indices = 0;
+     };
+@@ -526,8 +565,7 @@ void vtx_finish_jobs() {
+         MBatch &mb = raster_mbatch();
+         for (u32 ji = 0; ji < njobs; ji++) {
+             const DrawJob &j = *jobs[ji];
+-            const u32 base = (u32)mb.cverts.size(), first = (u32)mb.idx.size();
+-            mb.cverts.insert(mb.cverts.end(), j.outv.begin(), j.outv.end());
++            const u32 base = j.base, first = (u32)mb.idx.size();  // (shaded in place)
+             for (u32 t : j.tris) mb.idx.push_back((base + t) | MIDX_CPU);
+             mb.add_seg(j.ds, first);
+         }
+diff --git a/runtime/gpu/vk_shaders.h b/runtime/gpu/vk_shaders.h
+index b2e9eea..184a2b6 100644
+--- a/runtime/gpu/vk_shaders.h
++++ b/runtime/gpu/vk_shaders.h
+@@ -32,7 +32,12 @@ layout(location = 2) out vec4 v_tc2w;
+ layout(location = 3) out vec4 v_quat;
+ layout(location = 4) out vec4 v_view;
+ layout(location = 5) out vec2 v_zw;
++#ifdef NO_CLIP_DIST
++layout(location = 6) out float v_uclip;  // (the fragment shader discards by the PICA planes)
++out gl_PerVertex { vec4 gl_Position; };
++#else
+ out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[4]; };
++#endif
+ float V(uint i, uint k) { return (i & 0x80000000u) != 0u ? cv[(i & 0x7fffffffu) * 24u + k] : gv[i * 24u + k]; }
+ void main() {
+     const uint vid = uint(gl_VertexIndex);
+@@ -55,13 +60,20 @@ void main() {
+         pos.y = ((y + w) * D.vp.y + D.vp.w * w) / D.rt.y * 2.0 - w;
+     }
+     pos.z = z * D.rt.z + D.rt.w * w;
++#ifdef NO_DEPTH_CLAMP
++    pos.z = clamp(pos.z, 0.0, max(w, 0.0));
++#endif
+     pos.w = w;
+     gl_Position = pos;
+     const float eps = 0.00000001;
++#ifdef NO_CLIP_DIST
++    v_uclip = D.flags.x != 0u ? x * D.clip.x + y * D.clip.y + z * D.clip.z + w * D.clip.w + eps : 1.0;
++#else
+     gl_ClipDistance[0] = eps - z;
+     gl_ClipDistance[1] = z + w + eps;
+     gl_ClipDistance[2] = w - 0.00001 + eps;
+     gl_ClipDistance[3] = D.flags.x != 0u ? x * D.clip.x + y * D.clip.y + z * D.clip.z + w * D.clip.w + eps : 1.0;
++#endif
+     vec4 q = vec4(V(i, 4u), V(i, 5u), V(i, 6u), V(i, 7u));
+     const uint first = vid - vid % 3u;
+     if (vid != first) {
+@@ -430,6 +442,23 @@ void main() {
+ }
+ )";
+ 
++// a depth/stencil target (D24S8) sampled as an RGBA8 texture, made on the GPU: the bytes a write-back would put in
++// guest memory (z0, z1, z2, stencil), read as the 3DS's RGBA8 (A, B, G, R); rows upside down like kVkSnapGLSL.
++// Inputs: the target's depth (floats) and stencil (bytes) at its scaled size; p = width, rows (scaled), full width
++static const char *const kVkDepthSnapGLSL = R"(
++layout(std430, set = 0, binding = 0) readonly buffer B0 { float dz[]; };
++layout(std430, set = 0, binding = 1) readonly buffer B1 { uint8_t dsn[]; };
++layout(set = 0, binding = 5, rgba8) uniform writeonly image2D dst;
++void main() {
++    const uvec2 gid = gl_GlobalInvocationID.xy;
++    if (gid.x >= p.x || gid.y >= p.y) return;
++    const uint i = (p.y - 1u - gid.y) * p.z + gid.x;
++    const uint z = uint(dz[i] * 16777216.0);
++    const vec4 c = vec4(float(uint(dsn[i])), float((z >> 16) & 255u), float((z >> 8) & 255u), float(z & 255u));
++    imageStore(dst, ivec2(gid), c / 255.0);
++}
++)";
++
+ // a GPU copy of a guest image as a texture: rows upside down (the order of decoded textures), alpha opaque for formats
+ // without one; p = width, rows (scaled), opaque
+ static const char *const kVkSnapGLSL = R"(
+diff --git a/runtime/gpu/vs_aot_gen.cpp b/runtime/gpu/vs_aot_gen.cpp
+new file mode 100644
+index 0000000..f6a4fd8
+--- /dev/null
++++ b/runtime/gpu/vs_aot_gen.cpp
+@@ -0,0 +1,7 @@
++// Vertex programs translated to C++ (GPU_VS_AOT). Empty: generated from YOUR copy of the game with
++// GPU_VS_AOT_DUMP and tools/make_aot.py (see the README). It contains game data: never commit a filled one.
++#include "gpu/vs_aot_rt.h"
++namespace gpu {
++const VsAotEntry vs_aot_table[] = {{0, nullptr}};
++const u32 vs_aot_count = 0;
++}  // namespace gpu
+diff --git a/runtime/gpu/vs_aot_rt.h b/runtime/gpu/vs_aot_rt.h
+new file mode 100755
+index 0000000..91dff8d
+--- /dev/null
++++ b/runtime/gpu/vs_aot_rt.h
+@@ -0,0 +1,83 @@
++// Ajudantes dos vertex programs traduzidos para C++ (vs_aot_gen.cpp, feito por ambiente/make_aot.py a partir do que o
++// jogo grava com GPU_VS_AOT_DUMP). Cada operação é a MESMA conta do interpretador (shader.cpp), na mesma ordem, para o
++// resultado sair idêntico bit a bit (GPU_VS_AOT_VERIFY=1 confere). Código próprio do porte (RGDS Ports).
++#pragma once
++#include <cmath>
++#include "gpu/pica.h"
++
++namespace gpu {
++namespace aot {
++typedef float f4 __attribute__((ext_vector_type(4)));
++typedef u32 u4 __attribute__((ext_vector_type(4)));
++typedef s32 i4 __attribute__((ext_vector_type(4)));
++
++#define AR(i) (*(aot::f4 *)u.r[(i)].v)
++
++// PICA multiplication: 0 * inf = 0 (instead of NaN)
++static inline f4 pmul(f4 a, f4 b) {
++    f4 r = a * b;
++    i4 bad = (r != r) & (a == a) & (b == b);
++    return (f4)((i4)r & ~bad);
++}
++static inline float pmul1(float a, float b) {
++    float r = a * b;
++    if (r != r && a == a && b == b) r = 0;
++    return r;
++}
++static inline s32 to_s32(float f) {
++    if (!(f == f)) return 0;
++    if (f >= 2147483647.0f) return 0x7fffffff;
++    if (f <= -2147483648.0f) return (s32)0x80000000;
++    return (s32)f;
++}
++static inline f4 neg(f4 a, u32 m0, u32 m1, u32 m2, u32 m3) { return (f4)((u4)a ^ (u4){m0, m1, m2, m3}); }
++static inline f4 &rel(ShaderUnit &u, int base, s32 off) {
++    if (off < -128 || off > 127) off = 0;
++    const u32 uni = (u32)(base + off) & 0x7f;
++    return AR(uni >= 96 ? REG_ONE : REG_UNI + uni);
++}
++static inline f4 dp(f4 a, f4 b, int n) {
++    const f4 p = pmul(a, b);
++    float d = 0.0f;
++    d += p[0];
++    d += p[1];
++    d += p[2];
++    if (n == 4) d += p[3];
++    return (f4){d, d, d, d};
++}
++static inline f4 dph(f4 a, f4 b) {
++    a[3] = 1.0f;
++    return dp(a, b, 4);
++}
++static inline f4 dst(f4 a, f4 b) { return (f4){1.0f, pmul1(a[1], b[1]), a[2], b[3]}; }
++static inline f4 splat(float v) { return (f4){v, v, v, v}; }
++static inline f4 flr(f4 a) { return (f4){floorf(a[0]), floorf(a[1]), floorf(a[2]), floorf(a[3])}; }
++static inline f4 vmax(f4 a, f4 b) { return (f4)(((a > b) & (i4)a) | (~(a > b) & (i4)b)); }
++static inline f4 vmin(f4 a, f4 b) { return (f4)(((a < b) & (i4)a) | (~(a < b) & (i4)b)); }
++static inline f4 sge(f4 a, f4 b) { return (f4)((a >= b) & (i4)(f4){1, 1, 1, 1}); }
++static inline f4 slt(f4 a, f4 b) { return (f4)((a < b) & (i4)(f4){1, 1, 1, 1}); }
++static inline void wmask(f4 &d, f4 r, int m0, int m1, int m2, int m3) {
++    const i4 m = (i4){m0 ? -1 : 0, m1 ? -1 : 0, m2 ? -1 : 0, m3 ? -1 : 0};
++    d = (f4)(((i4)r & m) | ((i4)d & ~m));
++}
++static inline bool cmp(int op, float x, float y, bool c) {
++    switch (op) {
++    case 0: return x == y;
++    case 1: return x != y;
++    case 2: return x < y;
++    case 3: return x <= y;
++    case 4: return x > y;
++    case 5: return x >= y;
++    default: return c;
++    }
++}
++}  // namespace aot
++
++typedef void (*VsAotFn)(ShaderUnit &u);
++struct VsAotEntry {
++    u64 key;
++    VsAotFn fn;
++};
++extern const VsAotEntry vs_aot_table[];
++extern const u32 vs_aot_count;
++}  // namespace gpu
+diff --git a/runtime/gpu/vulkan.cpp b/runtime/gpu/vulkan.cpp
+index f02f23e..14adaf6 100644
+--- a/runtime/gpu/vulkan.cpp
++++ b/runtime/gpu/vulkan.cpp
+@@ -70,6 +70,8 @@ VkPhysicalDeviceProperties props;
+ PFN_vkCmdPushDescriptorSetKHR vkPushDescriptors;
+ VkFormat depth_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+ bool has_stencil_export = false, has_local_read = false, has_logic_op = false;
++// Mali-G52 (libmali): no push descriptors, depth clamp or clip distances (the fallbacks below)
++bool has_push = true, has_depth_clamp = true, has_clip_dist = true;
+ u32 S = 1;                     // internal resolution scale
+ u32 MS = 1;                    // MSAA samples (GPU_MSAA)
+ u32 aniso = 1;                 // max anisotropy (GPU_ANISO)
+@@ -174,8 +176,10 @@ struct Cmd {
+     u64 value = 0;
+     u32 qslot = 0;  // timestamp queries 2*qslot, 2*qslot+1
+     std::vector<BufP> chunks;
++    std::vector<VkDescriptorPool> dpools;  // (without push descriptors) the sets of this command buffer
+ };
+ VkCommandPool cmd_pool;
++std::vector<VkDescriptorPool> dpool_free;
+ std::deque<Cmd *> inflight;
+ std::vector<Cmd *> free_cmds;
+ Cmd *cur = nullptr;
+@@ -212,6 +216,8 @@ void reap(u64 done) {
+         for (BufP &b : c->chunks)
+             if (chunk_free.size() < kMaxFreeChunks) chunk_free.push_back(std::move(b));
+         c->chunks.clear();
++        for (VkDescriptorPool p : c->dpools) vkResetDescriptorPool(dev, p, 0), dpool_free.push_back(p);
++        c->dpools.clear();
+         vkResetCommandBuffer(c->cb, 0);
+         free_cmds.push_back(c);
+     }
+@@ -242,6 +248,52 @@ void wait_value(u64 v, const char *why = nullptr, u32 addr = 0) {
+     }
+ }
+ 
++// vkCmdPushDescriptorSetKHR, or (without push descriptors) a descriptor set from the recording command buffer's pools,
++// written and bound; the pools return to dpool_free when the command buffer completes (reap)
++VkDescriptorPool dpool_get() {
++    if (!dpool_free.empty()) {
++        VkDescriptorPool p = dpool_free.back();
++        dpool_free.pop_back();
++        return p;
++    }
++    const VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256},  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1536},
++                                       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},   {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2048},
++                                       {VK_DESCRIPTOR_TYPE_SAMPLER, 768},         {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 256}};
++    VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++    ci.maxSets = 256;
++    ci.poolSizeCount = (u32)(sizeof ps / sizeof ps[0]);
++    ci.pPoolSizes = ps;
++    VkDescriptorPool p;
++    VK_CHECK(vkCreateDescriptorPool(dev, &ci, nullptr, &p));
++    return p;
++}
++void push_desc(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout pl, VkDescriptorSetLayout dsl, u32 n,
++               const VkWriteDescriptorSet *w) {
++    if (has_push) {
++        vkPushDescriptors(cb, bp, pl, 0, n, w);
++        return;
++    }
++    Cmd *c = cur;  // (the descriptors are always written into the command buffer being recorded)
++    VkDescriptorSet ds = VK_NULL_HANDLE;
++    for (int t = 0; t < 2 && !ds; t++) {
++        if (c->dpools.empty() || t) c->dpools.push_back(dpool_get());
++        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++        ai.descriptorPool = c->dpools.back();
++        ai.descriptorSetCount = 1;
++        ai.pSetLayouts = &dsl;
++        if (vkAllocateDescriptorSets(dev, &ai, &ds) != VK_SUCCESS) ds = VK_NULL_HANDLE;
++    }
++    if (!ds) {
++        LOG("gpu vulkan: cannot allocate a descriptor set\n");
++        return;
++    }
++    thread_local std::vector<VkWriteDescriptorSet> ws;
++    ws.assign(w, w + n);
++    for (VkWriteDescriptorSet &x : ws) x.dstSet = ds;
++    vkUpdateDescriptorSets(dev, n, ws.data(), 0, nullptr);
++    vkCmdBindDescriptorSets(cb, bp, pl, 0, 1, &ds, 0, nullptr);
++}
++
+ // a full barrier: everything recorded before (and submitted earlier) happens before everything after
+ void barrier(VkCommandBuffer cb) {
+     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+@@ -476,7 +528,7 @@ VkShaderModule make_module(const std::vector<u32> &spv) {
+ }
+ 
+ // compute kernels: storage buffers 0-3, storage images 4-5, push constants p, q (uvec4 each)
+-enum Kern { K_ROT, K_ENC, K_DEC, K_DEC_DEPTH, K_ENC_DEPTH, K_TCONV, K_XFER, K_SNAP, K_COUNT };
++enum Kern { K_ROT, K_ENC, K_DEC, K_DEC_DEPTH, K_ENC_DEPTH, K_TCONV, K_XFER, K_SNAP, K_DSNAP, K_COUNT };
+ VkDescriptorSetLayout k_dsl;
+ VkPipelineLayout k_layout;
+ VkPipeline kpipe[K_COUNT];
+@@ -515,7 +567,7 @@ void dispatch(VkCommandBuffer cb, Kern k, std::initializer_list<KBind> binds, co
+         }
+         n++;
+     }
+-    vkPushDescriptors(cb, VK_PIPELINE_BIND_POINT_COMPUTE, k_layout, 0, n, wr);
++    push_desc(cb, VK_PIPELINE_BIND_POINT_COMPUTE, k_layout, k_dsl, n, wr);
+     u32 pc[8] = {};
+     memcpy(pc, p, 16);
+     if (q) memcpy(pc + 4, q, 16);
+@@ -566,7 +618,7 @@ void tf_dispatch(VkCommandBuffer cb, VkTfKernel k, VkImageView in, VkImageView o
+     w[1].pImageInfo = &ii[1];
+     w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+     w[2].pBufferInfo = &bi;
+-    vkPushDescriptors(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tf_layout, 0, 3, w);
++    push_desc(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tf_layout, tf_dsl, 3, w);
+     vkCmdPushConstants(cb, tf_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+     vkCmdDispatch(cb, (mw + 15) / 16, (mh + 15) / 16, n);
+ }
+@@ -662,7 +714,7 @@ VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, const DrawState *
+     vp.viewportCount = 1;
+     vp.scissorCount = 1;
+     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+-    rs.depthClampEnable = VK_TRUE;  // (Metal's depth clip mode "clamp")
++    rs.depthClampEnable = has_depth_clamp;  // (Metal's depth clip mode "clamp"; else limited in the vertex shader)
+     rs.polygonMode = VK_POLYGON_MODE_FILL;
+     rs.lineWidth = 1.0f;
+     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+@@ -677,7 +729,7 @@ VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, const DrawState *
+     } else if (!ds) {
+         ca.colorWriteMask = 0xf;
+     } else {
+-        const FsOptions fo{ShaderLang::GLSL, has_logic_op, MS};
++        const FsOptions fo{ShaderLang::GLSL, has_logic_op, MS, !has_clip_dist};
+         if (ds->color_write && ds->need_shade) {
+             if (!fs_hw_blend(*ds, fo)) {
+                 ca.colorWriteMask = 0xf;  // masking done in the shader
+@@ -880,6 +932,7 @@ void write_back_color(GRT &r) {
+     encode_guest_color(cb, r, *stage_color);
+     wait_value(submit(), "colour write-back", r.addr);
+     stage_color->invalidate();
++    drop_fill_notes(r.addr, rt_bytes(r));
+     r.hash = copy_hash(pptr(r.addr), stage_color->p, rt_bytes(r));
+     r.checked = g_frame.load(std::memory_order_relaxed);
+     r.synced = true;
+@@ -910,6 +963,7 @@ void write_back_depth(GRT &r) {
+     wait_value(submit(), "depth write-back", r.addr);
+     stage_dbytes->invalidate();
+     r.gpu_newer = false;
++    drop_fill_notes(r.addr, rt_bytes(r));
+     r.hash = copy_hash(p, stage_dbytes->p, rt_bytes(r));
+     r.checked = g_frame.load(std::memory_order_relaxed);
+     r.synced = true;
+@@ -1310,7 +1364,7 @@ struct {
+ 
+ VkPipeline build_pipeline(const DrawState &ds) {
+     const double t0 = now_ms();
+-    const FsOptions fo{ShaderLang::GLSL, has_logic_op, MS};
++    const FsOptions fo{ShaderLang::GLSL, has_logic_op, MS, !has_clip_dist};
+     const std::string src = gen_fs(ds, fo);
+     if (dump_shaders) LOG("gpu vulkan: new fragment shader:\n%s\n", src.c_str());
+     VkShaderModule fs = make_module(compile_glsl(src, shaderc_fragment_shader, "fragment shader"));
+@@ -1369,7 +1423,7 @@ void record_key(const std::string &key) {  // (pipe_mtx held)
+     pipe_list.record(key);
+ }
+ void verify_key(const std::string &key, const DrawState &ds) {
+-    const FsOptions fo{ShaderLang::GLSL, has_logic_op, MS};
++    const FsOptions fo{ShaderLang::GLSL, has_logic_op, MS, !has_clip_dist};
+     const DrawState d = decode_key(key);
+     if (fs_key(d) != key) LOG("gpu vulkan: KEY MISMATCH: fs_key(decode_key(k)) != k\n");
+     else if (gen_fs(d, fo) != gen_fs(ds, fo)) LOG("gpu vulkan: KEY MISMATCH: decoded state generates another shader\n");
+@@ -1608,6 +1662,7 @@ void finalize(PendingXfer &op) {
+     const u32 nb = rt_bytes(r);
+     if (op.rt_writeback && guest_kept(r, "vulkan")) {
+         op.gbytes->invalidate();
++        drop_fill_notes(r.addr, nb);
+         r.hash = copy_hash(pptr(r.addr), op.gbytes->p, nb);
+         r.checked = g_frame.load(std::memory_order_relaxed);
+         for (GRT *g : op.restored)  // (made from these bytes before they were in guest memory)
+@@ -1618,6 +1673,7 @@ void finalize(PendingXfer &op) {
+         return;
+     }
+     op.obytes->invalidate();
++    drop_fill_notes(op.out_paddr, op.out_size);
+     const u64 out_hash = copy_hash(pptr(op.out_paddr), op.obytes->p, op.out_size);
+     texcache_invalidate(op.out_paddr, op.out_size);
+     rts_overwritten(rts, op.out_paddr, op.out_size);
+@@ -1832,8 +1888,41 @@ struct Snap {
+     u64 id = 0, version = 0;
+ };
+ std::unordered_map<u64, Snap> snaps;
++// GPU_DEPTH_AS_COLOR (on unless 0): a D24S8 target drawn since its last write-back, sampled as an RGBA8 texture
++bool depth_as_color_on() {
++    static const bool on = !getenv("GPU_DEPTH_AS_COLOR") || atoi(getenv("GPU_DEPTH_AS_COLOR")) != 0;
++    return on;
++}
++GRT *depth_surface(u32 addr, u32 w, u32 h, u32 fmt) {
++    if (fmt != 0 || !depth_as_color_on() || MS > 1) return nullptr;
++    GRT *d = find_view(rts, addr, w, 3, true);
++    if (!d || !d->gpu_newer || d->h < h) return nullptr;
++    return d;
++}
++BufP dsnap_depth, dsnap_stencil;
++const Img *depth_snapshot(GRT &d, u32 w, u32 h) {
++    Snap &sn = snaps[(u64)d.addr << 32 ^ (u64)w << 20 ^ (u64)h << 4 ^ 0xd];
++    if (!sn.tex || sn.tex->w != w * S || sn.tex->h != h * S)
++        sn.tex = make_img(w * S, h * S, VK_FORMAT_R8G8B8A8_UNORM, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
++    const u32 W = d.w * S, H = h * S;
++    ensure_buffer(dsnap_depth, (size_t)W * H * 4, Mem::Device);
++    ensure_buffer(dsnap_stencil, (size_t)W * H, Mem::Device);
++    VkCommandBuffer cb = rec();
++    barrier(cb);
++    const VkBufferImageCopy cd = buf_copy(0, W, H, VK_IMAGE_ASPECT_DEPTH_BIT);
++    vkCmdCopyImageToBuffer(cb, d.tex->img, VK_IMAGE_LAYOUT_GENERAL, dsnap_depth->b, 1, &cd);
++    const VkBufferImageCopy cs = buf_copy(0, W, H, VK_IMAGE_ASPECT_STENCIL_BIT);
++    vkCmdCopyImageToBuffer(cb, d.tex->img, VK_IMAGE_LAYOUT_GENERAL, dsnap_stencil->b, 1, &cs);
++    barrier(cb);
++    const u32 p[4] = {w * S, h * S, W, 0};
++    dispatch(cb, K_DSNAP, {kb(0, *dsnap_depth), kb(1, *dsnap_stencil), ki(5, *sn.tex)}, p, nullptr, w * S, h * S);
++    return sn.tex.get();
++}
+ const Img *surface_snapshot(u32 addr, u32 w, u32 h, u32 fmt) {
+     GRT *r = find_color(rts, addr, w, fmt);
++    if (!r) {
++        if (GRT *d = depth_surface(addr, w, h, fmt)) return depth_snapshot(*d, w, h);
++    }
+     if (!r || r->h < h) return nullptr;
+     Snap &sn = snaps[(u64)addr << 32 ^ (u64)w << 20 ^ (u64)h << 4 ^ fmt];
+     if (!sn.tex || sn.tex->w != w * S || sn.tex->h != h * S) {
+@@ -1975,11 +2064,10 @@ bool init_device() {
+     std::vector<VkExtensionProperties> dep(ne);
+     vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, dep.data());
+     std::vector<const char *> dexts;
+-    if (!has_ext(dep, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+-        LOG("gpu vulkan: %s has no push descriptors, using the software renderer\n", props.deviceName);
+-        return false;
+-    }
+-    dexts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
++    // GPU_VK_DISABLE=push,depth_clamp,clip_distance too: the Mali paths, tried on a device with them
++    const char *dis0 = getenv("GPU_VK_DISABLE");
++    has_push = has_ext(dep, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) && !(dis0 && strstr(dis0, "push"));
++    if (has_push) dexts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+     // GPU_VK_DISABLE=stencil_export,logic_op,local_read: the paths for devices without them, tried on one with them
+     const char *dis = getenv("GPU_VK_DISABLE");
+     auto disabled = [&](const char *f) { return dis && strstr(dis, f); };
+@@ -1996,8 +2084,9 @@ bool init_device() {
+     const bool lr_ext = has_ext(dep, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+     if (lr_ext) f13.pNext = &lrf;
+     vkGetPhysicalDeviceFeatures2(phys, &f2);
+-    if (!f13.dynamicRendering || !f13.synchronization2 || !f12.timelineSemaphore || !f12.storageBuffer8BitAccess ||
+-        !f2.features.depthClamp || !f2.features.shaderClipDistance) {
++    has_depth_clamp = f2.features.depthClamp && !disabled("depth_clamp");
++    has_clip_dist = f2.features.shaderClipDistance && !disabled("clip_distance");
++    if (!f13.dynamicRendering || !f13.synchronization2 || !f12.timelineSemaphore || !f12.storageBuffer8BitAccess) {
+         LOG("gpu vulkan: %s lacks features this backend needs, using the software renderer\n", props.deviceName);
+         return false;
+     }
+@@ -2017,8 +2106,8 @@ bool init_device() {
+     e12.storageBuffer8BitAccess = VK_TRUE;
+     e12.uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess;
+     e12.hostQueryReset = f12.hostQueryReset;
+-    e2.features.depthClamp = VK_TRUE;
+-    e2.features.shaderClipDistance = VK_TRUE;
++    e2.features.depthClamp = has_depth_clamp;
++    e2.features.shaderClipDistance = has_clip_dist;
+     e2.features.logicOp = has_logic_op;
+     e2.features.samplerAnisotropy = f2.features.samplerAnisotropy;
+     e2.features.shaderStorageImageMultisample = f2.features.shaderStorageImageMultisample;
+@@ -2048,7 +2137,11 @@ bool init_device() {
+     }
+     vkGetDeviceQueue(dev, qfam, present_ok ? 1 : 0, &queue);
+     if (present_ok) vkGetDeviceQueue(dev, qfam, 0, &sdl_queue);
+-    vkPushDescriptors = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
++    if (has_push)
++        vkPushDescriptors = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
++    if (!has_push || !has_depth_clamp || !has_clip_dist)
++        LOG("gpu vulkan: without%s%s%s (fallbacks)\n", has_push ? "" : " push descriptors",
++            has_depth_clamp ? "" : " depth clamp", has_clip_dist ? "" : " clip distances");
+     // depth / stencil format
+     VkFormatProperties fp;
+     vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
+@@ -2084,7 +2177,7 @@ bool init_device() {
+             b[i] = {i, i < 4 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+-        ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
++        ci.flags = has_push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
+         ci.bindingCount = 6;
+         ci.pBindings = b;
+         VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &k_dsl));
+@@ -2102,7 +2195,7 @@ bool init_device() {
+             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+-        ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
++        ci.flags = has_push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
+         ci.bindingCount = 3;
+         ci.pBindings = b;
+         VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &tf_dsl));
+@@ -2118,7 +2211,7 @@ bool init_device() {
+         VkDescriptorSetLayoutBinding b[5];
+         for (u32 i = 0; i < 5; i++) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+-        ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
++        ci.flags = has_push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
+         ci.bindingCount = 5;
+         ci.pBindings = b;
+         VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &v_dsl));
+@@ -2141,7 +2234,7 @@ bool init_device() {
+             b[i] = {i, t, 1, (VkShaderStageFlags)(i >= 15 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT), nullptr};
+         }
+         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+-        ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
++        ci.flags = has_push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
+         ci.bindingCount = 18;
+         ci.pBindings = b;
+         VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &g_dsl));
+@@ -2184,11 +2277,19 @@ bool vk_init() {
+     if (be && (!strcmp(be, "sw") || !strcmp(be, "metal"))) return false;
+     if (!init_device()) return false;
+     // shaders
+-    vs_module = make_module(compile_glsl(kVkVertexGLSL, shaderc_vertex_shader, "vertex shader"));
++    {
++        std::string vsrc = kVkVertexGLSL;
++        std::string defs;
++        if (!has_clip_dist) defs += "#define NO_CLIP_DIST\n";
++        if (!has_depth_clamp) defs += "#define NO_DEPTH_CLAMP\n";
++        vsrc.insert(vsrc.find('\n') + 1, defs);
++        vs_module = make_module(compile_glsl(vsrc, shaderc_vertex_shader, "vertex shader"));
++    }
+     full_module = make_module(compile_glsl(kVkFullGLSL, shaderc_vertex_shader, "full-screen vertex shader"));
+     const char *ksrc[K_COUNT] = {kVkRotGLSL,       kVkEncGLSL,   kVkDecGLSL,  kVkDecDepthGLSL,
+-                                 kVkEncDepthGLSL,  kVkTconvGLSL, kVkXferGLSL, kVkSnapGLSL};
+-    const char *kname[K_COUNT] = {"k_rot", "k_enc", "k_dec", "k_dec_depth", "k_enc_depth", "k_tconv", "k_xfer", "k_snap"};
++                                 kVkEncDepthGLSL,  kVkTconvGLSL, kVkXferGLSL, kVkSnapGLSL, kVkDepthSnapGLSL};
++    const char *kname[K_COUNT] = {"k_rot", "k_enc", "k_dec", "k_dec_depth", "k_enc_depth", "k_tconv", "k_xfer", "k_snap",
++                                  "k_dsnap"};
+     for (int i = 0; i < K_COUNT; i++)
+         if (!(kpipe[i] = make_kernel((std::string(kVkKernelHead) + ksrc[i]).c_str(), kname[i]))) {
+             LOG("gpu vulkan: kernel %s failed, using the software renderer\n", kname[i]);
+@@ -2401,6 +2502,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+             if (!t.surf || surf_decoded.count(surf_key(t))) continue;
+             GRT *r = find_color(rts, t.surf_addr, t.w, t.surf_fmt);
+             if (r && r->h >= t.h) continue;
++            if (!r && depth_surface(t.surf_addr, t.w, t.h, t.surf_fmt)) continue;  // (sampled on the GPU)
+             vk_guest_read(t.surf_addr, t.w * t.h * pixel_bytes(cbuf_to_pixfmt(t.surf_fmt)));
+             surf_decoded[surf_key(t)] = texcache_get(t.surf_addr, t.w, t.h, t.surf_fmt, 1);
+         }
+@@ -2488,7 +2590,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+                 w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                 w[i].pBufferInfo = &bi[i];
+             }
+-            vkPushDescriptors(vcb, VK_PIPELINE_BIND_POINT_COMPUTE, v_layout, 0, 5, w);
++            push_desc(vcb, VK_PIPELINE_BIND_POINT_COMPUTE, v_layout, v_dsl, 5, w);
+             const u32 nt[4] = {g.nverts, 0, 0, 0};
+             vkCmdPushConstants(vcb, v_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, nt);
+             vkCmdDispatch(vcb, (g.nverts + 63) / 64, 1, 1);
+@@ -2699,7 +2801,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+                 w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                 w[i].pImageInfo = &ii[i];
+             }
+-            vkPushDescriptors(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, b_view ? 2 : 1, w);
++            push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, g_dsl, b_view ? 2 : 1, w);
+         };
+         if (restore_c) {
+             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_rcolor);
+@@ -2730,7 +2832,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+                 w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                 w[i].pImageInfo = &ii[i];
+             }
+-            vkPushDescriptors(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 2, w);
++            push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, g_dsl, 2, w);
+             vkCmdDraw(cb, 3, 1, 0, 0);  // (without stencil export: depth, stencil 0)
+             if (!p_rdepth && dep->fmt == 3) {  // the stencil, bit by bit
+                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_rstencil_bit);
+@@ -2822,7 +2924,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+         else put_buf(15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, dummy_buf->b, 0, VK_WHOLE_SIZE);
+         put_buf(16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, cbuf.buf->b, cbuf.off, cbytes);
+         put_buf(17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ibuf.buf->b, ibuf.off, ibytes);
+-        vkPushDescriptors(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, nw, w);
++        push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, g_dsl, nw, w);
+         if (pr.fetch) {  // the destination as earlier draws left it (draws overlapping themselves: not exact)
+             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+             mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+@@ -3094,6 +3196,7 @@ bool vk_gpu_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32
+ bool vk_surface_for(u32 addr, u32 w, u32 h, u32 fmt) {
+     if (!active || fmt > 4) return false;
+     GRT *r = find_color(rts, addr, w, fmt);
++    if (!r && depth_surface(addr, w, h, fmt)) return true;  // (a depth target as a colour texture: depth_snapshot)
+     if (!r || !gpu_valid(*r) || r->clear_next) return false;
+     if (r->h < h) r = grow(*r, h);
+     return r != nullptr;
+diff --git a/runtime/gpu_iface.h b/runtime/gpu_iface.h
+index 168d211..51ccad2 100644
+--- a/runtime/gpu_iface.h
++++ b/runtime/gpu_iface.h
+@@ -11,6 +11,9 @@ void init();
+ void process_command_list(u32 paddr, u32 size_bytes);
+ void memory_fill(u32 start_paddr, u32 end_paddr, u32 value, u32 control);
+ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags);
++// (GPU_FRAMESKIP) the framebuffer's last image is from a skipped frame: keep showing the screen as it is
++bool display_skipped(u32 fb_paddr);
++unsigned long frames_done();  // (GPU_FRAMESKIP) frames of the top screen the game finished, drawn or skipped
+ void invalidate_memory(u32 paddr, u32 size);
+ void vblank();  // (any thread) a new frame: see gpu/gpu.h
+ bool save_state(const char *path);
+diff --git a/runtime/kernel.cpp b/runtime/kernel.cpp
+index c31d0b5..52272e7 100644
+--- a/runtime/kernel.cpp
++++ b/runtime/kernel.cpp
+@@ -1,4 +1,7 @@
+ // Kernel objects, scheduler and SVCs.
++#include <cstdio>
++#include <cstring>
++#include <vector>
+ #include "kernel.h"
+ 
+ #include <dlfcn.h>
+@@ -1215,8 +1218,46 @@ extern "C" void rt_svc(CPU *c, u32 imm) { kernel::svc_dispatch(c, imm); }
+ 
+ volatile u32 rt_preempt_flag;
+ 
+-extern "C" void rt_preempt(CPU *) {
++// RECOMP_LOOP_BREAK=pc:offset:reg,... (hex): a guest loop at pc walking a linked list (node in register reg, next
++// pointer at node+offset) whose node points to itself never ends (Pokemon Omega Ruby's DSP wave buffer queue, now
++// and then): when the loop is preempted there, the list is cut at that node
++namespace {
++struct LoopBreak {
++    u32 pc, off, reg;
++};
++const std::vector<LoopBreak> &loop_breaks() {
++    static const std::vector<LoopBreak> v = [] {
++        std::vector<LoopBreak> r;
++        if (const char *e = getenv("RECOMP_LOOP_BREAK"))
++            for (const char *q = e; *q;) {
++                unsigned pc = 0, off = 0, reg = 0;
++                if (sscanf(q, "%x:%x:%x", &pc, &off, &reg) == 3 && reg < 16) r.push_back({pc, off, reg});
++                const char *c = strchr(q, ',');
++                if (!c) break;
++                q = c + 1;
++            }
++        return r;
++    }();
++    return v;
++}
++void loop_break(CPU *c) {
++    for (const LoopBreak &b : loop_breaks()) {
++        if ((c->pc & ~1u) != b.pc) continue;
++        const u32 node = c->r[b.reg];
++        if (!node || (node & 3) || node >= 0xF0000000u) continue;
++        u32 next;
++        memcpy(&next, gptr(node + b.off), 4);
++        if (next != node) continue;
++        const u32 zero = 0;
++        memcpy(gptr(node + b.off), &zero, 4);
++        LOG("[kernel] loop at %08x: node %08x pointed to itself (+%x), list cut\n", b.pc, node, b.off);
++    }
++}
++}  // namespace
++
++extern "C" void rt_preempt(CPU *c) {
+     using namespace kernel;
++    if (!loop_breaks().empty()) loop_break(c);
+     if (deterministic()) {
+         // (rt_preempt_flag stays set: every backward branch comes here and counts as guest time)
+         static u32 left = kDetBranchesPerStep;  // (only the running thread executes guest code)
+diff --git a/runtime/menu.cpp b/runtime/menu.cpp
+index 74c7878..25548af 100644
+--- a/runtime/menu.cpp
++++ b/runtime/menu.cpp
+@@ -36,6 +36,7 @@ SDL_Renderer *ren;
+ bool open_ = false;
+ constexpr const char *kDevice = TARGET_OS_IOS ? "device" : TARGET_OS_OSX ? "Mac" : "computer";  // whose clock the 3DS clock follows
+ float fps = 0;
++float fps_real = -1;  // (frame generation: the frames the game drew)
+ 
+ // ---- text
+ struct Text {
+@@ -820,6 +821,7 @@ void toggle() {
+ }
+ 
+ void set_fps(float f) { fps = f; }
++void set_fps_real(float f) { fps_real = f; }
+ 
+ bool keyboard_open() { return kb_open; }
+ 
+@@ -939,8 +941,9 @@ void draw() {
+     const SDL_Color white{255, 255, 255, 255}, grey{170, 174, 182, 255}, accent{255, 205, 64, 255};
+ 
+     if (s.show_fps) {
+-        char f[32];
+-        snprintf(f, sizeof f, "%.0f fps", fps);
++        char f[48];
++        if (fps_real >= 0) snprintf(f, sizeof f, "%.0f real | %.0f tela", fps_real, fps);
++        else snprintf(f, sizeof f, "%.0f fps", fps);
+         const Text &t = text(f, 13 * l.k, white, true);
+         fill(8 * l.k, 8 * l.k, t.w + 12 * l.k, t.h + 6 * l.k, {0, 0, 0, 150});
+         put(t, 14 * l.k, 11 * l.k);
+diff --git a/runtime/menu.h b/runtime/menu.h
+index 186026d..463a00b 100644
+--- a/runtime/menu.h
++++ b/runtime/menu.h
+@@ -13,6 +13,7 @@ bool handle_event(const SDL_Event &ev);  // true if the menu used the event (the
+ void update();                           // once per host frame: gamepad stick navigation
+ void draw();                             // after the game screens, before SDL_RenderPresent
+ void set_fps(float fps);                 // the game's frame rate, for the counter
++void set_fps_real(float fps);            // (frame generation) the frames the game drew; < 0: not shown
+ }  // namespace menu
+ 
+ // frontend.cpp: what the menu changes
+diff --git a/runtime/platform_posix.cpp b/runtime/platform_posix.cpp
+index 0baf8aa..33b5211 100644
+--- a/runtime/platform_posix.cpp
++++ b/runtime/platform_posix.cpp
+@@ -1,4 +1,7 @@
+ // runtime/platform.h on Linux (and other POSIX systems without Apple's frameworks).
++#include <sys/syscall.h>
++#include <dlfcn.h>
++#include <csignal>
+ #include "platform.h"
+ 
+ #include <SDL3/SDL.h>
+@@ -49,10 +52,92 @@ std::string device_name() {
+ 
+ void set_thread_interactive() { SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH); }
+ 
++
++// ---- sampling profiler (RECOMP_PROF): per-thread CPU-time timers, a SIGPROF handler storing pc/lr
++namespace prof {
++struct Sample {
++    uintptr_t pc, lr;
++    uint32_t tag;
++};
++constexpr uint32_t kMax = 1u << 21;
++static Sample *samples;
++static std::atomic<uint32_t> count{0};
++static const char *names[16];
++static std::atomic<uint32_t> ntags{0};
++static void on_sig(int, siginfo_t *si, void *uc) {
++    const uint32_t i = count.fetch_add(1, std::memory_order_relaxed);
++    if (i >= kMax) return;
++    const ucontext_t *c = (const ucontext_t *)uc;
++#if defined(__aarch64__)
++    samples[i] = {(uintptr_t)c->uc_mcontext.pc, (uintptr_t)c->uc_mcontext.regs[30], (uint32_t)si->si_value.sival_int};
++#elif defined(__x86_64__)
++    samples[i] = {(uintptr_t)c->uc_mcontext.gregs[REG_RIP], 0, (uint32_t)si->si_value.sival_int};
++#endif
++}
++static void thread_start(const char *name) {
++    static const char *file = getenv("RECOMP_PROF");
++    if (!file) return;
++    static const std::string want = getenv("RECOMP_PROF_THREADS") ? getenv("RECOMP_PROF_THREADS") : "gx";
++    if (("," + want + ",").find("," + std::string(name) + ",") == std::string::npos) return;
++    static bool init = [] {
++        samples = (Sample *)calloc(kMax, sizeof(Sample));
++        struct sigaction sa {};
++        sa.sa_sigaction = on_sig;
++        sa.sa_flags = SA_SIGINFO | SA_RESTART;
++        sigaction(SIGPROF, &sa, nullptr);
++        return true;
++    }();
++    (void)init;
++    const uint32_t tag = ntags.fetch_add(1);
++    if (tag >= 16) return;
++    names[tag] = strdup(name);
++    sigevent ev {};
++    ev.sigev_notify = SIGEV_THREAD_ID;
++    ev.sigev_signo = SIGPROF;
++    ev.sigev_value.sival_int = (int)tag;
++    ev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
++    timer_t t;
++    if (timer_create(CLOCK_THREAD_CPUTIME_ID, &ev, &t) != 0) return;
++    const long us = getenv("RECOMP_PROF_US") ? atol(getenv("RECOMP_PROF_US")) : 1000;
++    itimerspec its {};
++    its.it_interval.tv_nsec = its.it_value.tv_nsec = us * 1000;
++    timer_settime(t, 0, &its, nullptr);
++}
++}  // namespace prof
++
++void prof_dump() {
++    const char *file = getenv("RECOMP_PROF");
++    if (!file || !prof::samples) return;
++    FILE *f = fopen(file, "w");
++    if (!f) return;
++    const uint32_t n = std::min(prof::count.load(), prof::kMax);
++    auto where = [](uintptr_t a, std::string &lib, uintptr_t &off) {
++        Dl_info di;
++        if (a && dladdr((void *)a, &di) && di.dli_fname) {
++            lib = di.dli_fname;
++            off = a - (uintptr_t)di.dli_fbase;
++        } else {
++            lib = "?";
++            off = a;
++        }
++    };
++    for (uint32_t i = 0; i < n; i++) {
++        const prof::Sample &s = prof::samples[i];
++        std::string l1, l2;
++        uintptr_t o1, o2;
++        where(s.pc, l1, o1);
++        where(s.lr, l2, o2);
++        fprintf(f, "%s %s %lx %s %lx\n", s.tag < 16 && prof::names[s.tag] ? prof::names[s.tag] : "?", l1.c_str(),
++                (unsigned long)o1, l2.c_str(), (unsigned long)o2);
++    }
++    fclose(f);
++}
++
+ void set_thread_name(const char *name) {
+     char n[16];
+     snprintf(n, sizeof n, "%s", name);
+     pthread_setname_np(pthread_self(), n);
++    prof::thread_start(n);
+ }
+ 
+ // each thread's time on a CPU (ns) from /proc/self/task/<tid>/schedstat, its name from comm
+diff --git a/runtime/services/fs.cpp b/runtime/services/fs.cpp
+index 709be73..ba948f2 100644
+--- a/runtime/services/fs.cpp
++++ b/runtime/services/fs.cpp
+@@ -404,7 +404,7 @@ struct FileSession : Service {
+     std::string path;
+     FileSession() : Service("fs file") {}
+     ~FileSession() override {
+-        if (fd >= 0 && !romfs) close(fd);
++        if (fd >= 0 && !romfs) fsync(fd), close(fd);  // (the save on disk even if the device is switched off)
+     }
+     u64 file_size() {
+         if (romfs) return size;
+@@ -855,12 +855,26 @@ struct FsUser : Service {
+             ipc.set(5, fi.duplicate);
+             break;
+         }
+-        case 0x0851: {  // CreateExtSaveData(info[0..5 words], ...)
+-            // ExtSaveDataInfo: media type (u8), unknown, save id (u64)...
++        case 0x0851: {  // CreateExtSaveData(info[4 words], directories, files, size limit u64, smdh size, ...)
++            // ExtSaveDataInfo: media type (u8), unknown, save id (u64)... The format is kept for GetFormatInfo:
++            // Pokemon Omega Ruby compares the directories/files with its own and asks to recreate it if they differ
+             u32 lo = ipc[2], hi = ipc[3];
+             char b[64];
+             snprintf(b, sizeof b, "/extdata/%08x%08x", hi, lo);
+-            fsys::create_directories(save_root() + b);
++            const std::string d = save_root() + b;
++            fsys::create_directories(d);
++            write_format_info(d, 0, ipc[5], ipc[6], 0);
++            ipc.ok();
++            break;
++        }
++        case 0x0852: {  // DeleteExtSaveData(info[4 words])
++            u32 lo = ipc[2], hi = ipc[3];
++            char b[64];
++            snprintf(b, sizeof b, "/extdata/%08x%08x", hi, lo);
++            const std::string d = save_root() + b;
++            std::error_code ec;
++            fsys::remove_all(d, ec);
++            fsys::remove(d + ".format", ec);
+             ipc.ok();
+             break;
+         }
+diff --git a/runtime/services/gsp.cpp b/runtime/services/gsp.cpp
+index da7591d..9b168b3 100644
+--- a/runtime/services/gsp.cpp
++++ b/runtime/services/gsp.cpp
+@@ -1,5 +1,6 @@
+ // gsp::Gpu: GPU access rights, the interrupt relay queue, GX commands and framebuffer swaps.
+ // GX commands run asynchronously on the GPU (host main) thread, which signals their interrupts.
++#include <atomic>
+ #include <condition_variable>
+ #include <deque>
+ #include <sys/stat.h>
+@@ -155,6 +156,15 @@ void gsp_frame_boundary() {
+     if (cur_frame == dump_frame) dump_state = 1;
+ }
+ 
++// GSP_EARLY=n: P3D (command list) and PPF (display transfer) told to the game when it queues them, with at most n
++// of them not yet run by the GX thread: the game computes the next frame while the GX thread draws this one
++static const int gsp_early = [] {
++    const char *e = getenv("GSP_EARLY");
++    return e ? atoi(e) : 0;
++}();
++static std::atomic<int> early_pending{0};
++constexpr u32 kEarlyMark = 0x80000000u;  // (c[7] of a command whose interrupt was already signalled)
++
+ // (GPU thread) executes queued GX commands
+ void gsp_process_gx() {
+     for (;;) {
+@@ -196,7 +206,8 @@ void gsp_process_gx() {
+             gpu::process_command_list(va2pa(c[1]), c[2]);
+             gx_stats.cmdlists++;
+             gx_stats.gpu_ns += real_ns() - t0;
+-            irqs.push_back(P3D);
++            if (c[7] & kEarlyMark) early_pending--;  // (GSP_EARLY: already told)
++            else irqs.push_back(P3D);
+             break;
+         }
+         case 0x02: {  // MemoryFill
+@@ -211,7 +222,8 @@ void gsp_process_gx() {
+         case 0x03:  // DisplayTransfer
+             gx_stats.transfers++;
+             gpu::display_transfer(va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5]);
+-            irqs.push_back(PPF);
++            if (c[7] & kEarlyMark) early_pending--;  // (GSP_EARLY: already told)
++            else irqs.push_back(PPF);
+             break;
+         case 0x04:  // TextureCopy
+             gpu::texture_copy(va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5], c[6]);
+@@ -242,7 +254,14 @@ void frontend_wake();
+ 
+ // (lock held) a command for the GX thread; deterministic mode waits until it is done, interrupts signalled, so the
+ // game finds it finished at the same point every run
+-static void queue_gx(const std::array<u32, 8> &c) {
++static void queue_gx(const std::array<u32, 8> &c0) {
++    std::array<u32, 8> c = c0;
++    const u32 id = c[0] & 0xFF;
++    if (gsp_early > 0 && !deterministic() && (id == 0x01 || id == 0x03) && early_pending.load() < gsp_early) {
++        c[7] |= kEarlyMark;
++        early_pending++;
++        signal_irq(id == 0x01 ? P3D : PPF);
++    }
+     std::lock_guard<std::mutex> lk(gsp.qm);
+     gsp.queue.push_back(c);
+     gsp.queued++;
+diff --git a/runtime/settings.cpp b/runtime/settings.cpp
+index 947f95d..be27a66 100644
+--- a/runtime/settings.cpp
++++ b/runtime/settings.cpp
+@@ -2,6 +2,10 @@
+ #include "settings.h"
+ 
+ #include <sys/stat.h>
++#ifndef _WIN32
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -79,7 +83,11 @@ void settings_load() {
+ 
+ void settings_save() {
+     const Settings &s = g_settings;
+-    std::ofstream f(settings_path());
++    // written whole to a new file, synced, then renamed over the old one: a device switched off with the game open
++    // left an empty settings.ini (every option back to its heavy default)
++    const std::string path = settings_path(), tmp = path + ".new";
++    {
++    std::ofstream f(tmp);
+     f << "# written by the in-game menu (Esc)\n"
+       << "scale=" << s.scale << "\nmsaa=" << s.msaa << "\naniso=" << s.aniso << "\nlayout=" << s.layout
+       << "\nfullscreen=" << s.fullscreen << "\nsplit=" << s.split << "\nfullscreen2=" << s.fullscreen2
+@@ -91,6 +99,14 @@ void settings_save() {
+       << "\npip_size=" << s.pip_size << "\nauto_focus=" << s.auto_focus << "\nhud=" << s.hud
+       << "\ntex_filter=" << s.tex_filter << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
+       << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y << "\n";
++    f.close();
++    if (!f) return;
++    }
++#ifndef _WIN32
++    if (int fd = ::open(tmp.c_str(), O_RDONLY); fd >= 0) ::fsync(fd), ::close(fd);
++#endif
++    std::error_code ec;
++    std::filesystem::rename(tmp, path, ec);
+ }
+ 
+ // ---- saves

@@ -1,0 +1,16 @@
+# Nunca versionar arquivos do jogo nem derivados dele
+*.3ds
+*.cci
+*.cia
+*.romfs
+romfs.bin
+code.bin
+data/
+generated/
+vs_aot_dump.cpp
+vs_aot_gen.cpp
+oras
+*.ppm
+log.txt*
+save/
+__pycache__/
