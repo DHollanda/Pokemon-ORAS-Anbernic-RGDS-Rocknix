@@ -9,7 +9,8 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 IP=$1
 [ -n "$IP" ] || { echo "uso: sh 07_atualizar_aot.sh <IP do RG DS>"; exit 1; }
 K="-o BatchMode=yes -o StrictHostKeyChecking=accept-new"
-G=/storage/roms/ports/omega-ruby-rgds
+. "$REPO/scripts/jogo.sh"
+G=$PASTA
 mkdir -p "$WORK/aot"
 scp -q $K root@$IP:$G/save/vs_aot_dump.cpp "$WORK/aot/dump_rgds.cpp" || { echo "Ainda não há programas gravados: jogue um pouco antes."; exit 1; }
 cd "$WORK/3dsrecomp"

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Pokémon Omega Ruby: porte nativo (3dsrecomp) para o Anbernic RG DS com ROCKNIX.
-# Arquivos em /storage/roms/ports/omega-ruby-rgds/. No jogo, Select + Start abre o menu do porte (saves, gráficos, sair).
+# Pokémon Omega Ruby: porte nativo (3dsrecomp) para o Anbernic RG DS com ROCKNIX (o passo 6 troca o nome e a pasta
+# para o Alpha Sapphire).
+# Arquivos em /storage/roms/ports/omega-ruby-rgds/. No jogo, o botão de trocar telas (ou Select + Start) abre o menu do porte.
 GAMEDIR=/storage/roms/ports/omega-ruby-rgds
 cd "$GAMEDIR" || exit 1
 exec > "$GAMEDIR/log.txt" 2>&1
@@ -13,7 +14,10 @@ export SDL_VIDEO_DRIVER=wayland
 
 # Configurações leves para a Mali-G52 e as telas de 640x480 (um settings.ini vazio, de quando o aparelho desliga com
 # o jogo aberto, é refeito).
-SAVE="$GAMEDIR/save/000400000011c400"
+# Omega Ruby (000400000011c400) ou Alpha Sapphire (000400000011c500): o ID vem da ROM extraída.
+TID=$(grep -o '"program_id": "[0-9a-f]*"' "$GAMEDIR/data/oras/info.json" 2>/dev/null | grep -o '[0-9a-f]\{16\}')
+[ -n "$TID" ] || TID=000400000011c400
+SAVE="$GAMEDIR/save/$TID"
 mkdir -p "$SAVE"
 [ -s "$SAVE/settings.ini" ] || printf 'scale=1\nmsaa=1\naniso=1\nshow_fps=1\n' > "$SAVE/settings.ini"
 for kv in scale=1 msaa=1 aniso=1; do
@@ -47,9 +51,15 @@ export GPU_TRUST_RT=1
 export GPU_VS_AOT_DUMP=$GAMEDIR/save/vs_aot_dump.cpp
 # Analógico: ganho 2.0 e zona morta 1800 (andar devagar com pouco curso, normal a partir de ~25%).
 export RECOMP_STICK_GAIN=2.0 RECOMP_STICK_DEADZONE=1800
-# Proteção contra um travamento raro na fila de som do jogo (endereços do Omega Ruby EUA Rev 2: apague a linha para
-# outras versões).
-export RECOMP_LOOP_BREAK=190c80:14:0,18ec70:14:2,192d24:14:0,192d60:14:0,192d7c:14:0
+# Proteção contra um travamento raro na fila de som do jogo (endereços do Omega Ruby EUA Rev 2: só vale para ele).
+if sha1sum "$GAMEDIR/data/oras/code.bin" 2>/dev/null | grep -q "^f0a007360be0e6ea096bb0518cef52c93cf4e165"; then
+  export RECOMP_LOOP_BREAK=190c80:14:0,18ec70:14:2,192d24:14:0,192d60:14:0,192d7c:14:0
+fi
+# Fonte do ROCKNIX com japonês e coreano (o menu do porte fala a língua das ROMs do Japão e da Coreia).
+export RECOMP_EXTRA_FONTS=/usr/config/emulationstation/resources/DroidSansFallbackFull.ttf
+# Idioma do jogo: o da região da ROM (Japão: japonês; Coreia: coreano; outras: inglês). Para outro, descomente:
+# 1 inglês, 2 francês, 3 alemão, 4 italiano, 5 espanhol.
+# export RECOMP_LANGUAGE=1
 
 # Modo desempenho: CPU e GPU na frequência máxima enquanto o jogo roda; ao sair, volta o que estava antes.
 MODO_DESEMPENHO=1
@@ -85,8 +95,16 @@ restaura_teclado() {
 }
 
 # Limite de memória: passando de 1500 MB, guarda_memoria.sh fecha só o jogo, antes de o aparelho travar.
-./oras data/oras &
-P=$!
-echo 1000 > /proc/$P/oom_score_adj
-sh ./guarda_memoria.sh $P 1500 &
-wait $P
+# "Restart game" no menu: o jogo sai com o código 75 e este laço o abre de novo.
+export RECOMP_RESTART_EXIT=75
+while :; do
+  ./oras data/oras &
+  P=$!
+  echo 1000 > /proc/$P/oom_score_adj
+  sh ./guarda_memoria.sh $P 1500 &
+  G=$!
+  wait $P
+  RC=$?
+  kill $G 2>/dev/null
+  [ "$RC" = 75 ] || break
+done

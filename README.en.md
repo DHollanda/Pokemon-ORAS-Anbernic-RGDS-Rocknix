@@ -1,15 +1,15 @@
-# Pokémon Omega Ruby — RG DS Port (ROCKNIX)
+# Pokémon Omega Ruby / Alpha Sapphire — RG DS Port (ROCKNIX)
 
 [Português](README.md) | **English**
 
-A **native** port of *Pokémon Omega Ruby* for the **Anbernic RG DS** running **ROCKNIX**, with both screens, touch,
+A **native** port of *Pokémon Omega Ruby* and *Alpha Sapphire* for the **Anbernic RG DS** running **ROCKNIX**, with both screens, touch,
 sound and controls.
 
 This is not an emulator: the game's code is translated to native ARM64 code by
 [3dsrecomp](https://github.com/nathsou/3dsrecomp). This repository provides the changes that make it work, and run
 well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
 
-> **This repository contains no game files.** You need your own *Pokémon Omega Ruby* cartridge and a dump you made of
+> **This repository contains no game files.** You need your own *Pokémon Omega Ruby* or *Alpha Sapphire* cartridge and a dump you made of
 > it yourself. Do not distribute dumps, compiled executables or any files generated from the game.
 
 ---
@@ -37,12 +37,15 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
 - ~15 GB free and an internet connection.
 
 **Game**
-- A ROM of **your own** *Pokémon Omega Ruby* cartridge, **which must be a decrypted `.3ds` file**, from the **US
-  version, Rev 2** (ID `000400000011C400`). You can make one on a 3DS with homebrew using GodMode9 (decrypted
-  cartridge dump, saved as `.3ds`).
+- A ROM of **your own** *Pokémon Omega Ruby* (ID `000400000011C400`) or *Alpha Sapphire* (ID `000400000011C500`)
+  cartridge, **which must be a decrypted `.3ds` file**. You can make one on a 3DS with homebrew using GodMode9
+  (decrypted cartridge dump, saved as `.3ds`).
   - **Not supported:** `.cia`, `.cxi`, encrypted ROMs, or compressed archives (`.zip`, `.7z`): extract them first.
-  - **Only the US (USA) version, Rev 2, is supported.** Other regions (Europe, Japan, Korea) and other revisions are
-    not supported: the extraction script warns if the ROM is not USA Rev 2.
+  - The game (OR or AS) and its region are **detected automatically** by step 3. Any region works (USA, Europe,
+    Japan, Korea). **Only Omega Ruby USA Rev 2 has actually been tested**; the others should work but are untested.
+  - The language follows the region: **Japanese** ROMs start in Japanese and **Korean** ones in Korean, with the
+    **port menu translated** to match. The others start in English (another language: `RECOMP_LANGUAGE` in the shortcut).
+  - In Alpha Sapphire the port menu's accent color is blue; in Omega Ruby, red.
 
 ---
 
@@ -109,7 +112,7 @@ Run the scripts in order:
 ### 6. Play
 
 1. On the RG DS, refresh the game list (*Start → Game Settings → Update Gamelists*) or reboot the device.
-2. Open **Ports → Omega Ruby RGDS Port**.
+2. Open **Ports → Omega Ruby RGDS Port** (or **Alpha Sapphire RGDS Port**).
 
 The first time, the game prepares visual effects as they appear, so there may be small hitches. They are cached and
 do not happen again.
@@ -134,36 +137,37 @@ Close and reopen the game to use the new version. Each round makes more of the g
 |---|---|
 | Buttons, D-pad, analog stick | the same as on the 3DS (stick = Circle Pad) |
 | Bottom screen | touch screen |
-| **Home** (the button next to the Anbernic button) or **Select + Start** | opens/closes the port menu (the game is paused while it is open) |
+| **X** | the 3DS's X (opens the game's menu); **Y** is the 3DS's Y |
+| **Screen-swap button** (next to the Anbernic button) or **Select + Start** | opens/closes the port menu (the game is paused while it is open). The Anbernic button does not open it |
 | **L2** | turns the **turbo** on/off (speed chosen in the menu) |
 
 ## Port menu
 
-Open it with **Home** (or Select + Start). The menu shows in the middle of the top screen. Move with the D-pad, **A** selects, **←/→** change a value, **B** goes back.
+Open it with the **screen-swap button** (or Select + Start). The menu shows on the bottom screen while the top one keeps showing the game. Move with the D-pad, **A** selects, **←/→** change a value, **B** goes back.
 The clock and the battery level show at the top. Everything is saved in `settings.ini` and applies the next time the
 game starts.
 
 | Page | Options |
 |---|---|
-| Main | **FPS counter** (`30 FPS`, or `20 FPS \| 30 FPS FG` with frame generation: real \| on screen) |
-| **Image & colors** | presets **Original**, **Vivid**, **3DS screen** and **Custom**; saturation, contrast, brightness, gamma, color temperature (warm/cool) and sharpness. While this page is open the menu sits on the bottom screen only, and the top screen shows the change live |
-| Graphics | **Frame generation** (on/off) and its level: *Strict* (fewer flaws), *Balanced*, *Loose* (smoother) |
-| Speed & audio | game speed, **Turbo** and **Turbo speed** (150–400%), volume. With the turbo on, `TURBO 200%` shows in the corner; the actual speed depends on what the RG DS can handle in the scene |
-| Controls | Home opens the menu (on/off), L2 = turbo (off: L2 is ZL), analog stick sensitivity and dead zone |
+| Main | **FPS counter** (`30 FPS`, or `20 FPS \| 30 FPS FG` with frame generation: real \| on screen), **Volume**, **Restart game** |
+| Saves | back up now, back up at each launch (the last 3 automatic copies are kept), restore or delete backups |
+| **Image & colors** | presets **Original**, **3DS screen**, **Vivid**, **Extra Vivid**, **Cool** and **Custom**; saturation, contrast, brightness, gamma, color temperature (warm/cool) and sharpness. While this page is open the menu sits on the bottom screen only, and the top screen shows the change live |
+| Graphics | anti-aliasing (everything else is fixed at the values made for the RG DS) |
+| Controls | L2 = 150% turbo (off: L2 is ZL), analog stick sensitivity, **smoothing** and dead zone |
 
 ## Where files live
 
 | | Path on the RG DS |
 |---|---|
-| Port | `/storage/roms/ports/omega-ruby-rgds/` |
-| Saves and settings | `/storage/roms/ports/omega-ruby-rgds/save/000400000011c400/` |
-| Automatic save backups | `.../save/000400000011c400/backups/` |
-| Log (for troubleshooting) | `/storage/roms/ports/omega-ruby-rgds/log.txt` |
-| Shortcut | `/storage/roms/ports/Omega Ruby RGDS Port.sh` |
+| Port | `/storage/roms/ports/omega-ruby-rgds/` (Alpha Sapphire: `alpha-sapphire-rgds/`) |
+| Saves and settings | `.../save/000400000011c400/` (Alpha Sapphire: `.../save/000400000011c500/`) |
+| Automatic save backups | `.../save/<ID>/backups/` |
+| Log (for troubleshooting) | `.../log.txt` |
+| Shortcut | `/storage/roms/ports/Omega Ruby RGDS Port.sh` (or `Alpha Sapphire RGDS Port.sh`) |
 
 ## Settings (in the shortcut)
 
-The `Omega Ruby RGDS Port.sh` shortcut has its options commented. Frame generation and the analog stick can also be
+The shortcut (`Omega Ruby RGDS Port.sh` or `Alpha Sapphire RGDS Port.sh`) has its options commented. Frame generation and the analog stick can also be
 set in the menu: the variables below only give the starting value, and what is chosen in the menu wins afterwards.
 The main ones:
 

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Passo 3: extrai o SEU dump de Pokémon Omega Ruby (.3ds/.cci descriptografado, tirado do seu próprio cartucho) para
+# Passo 3: extrai o SEU dump de Pokémon Omega Ruby ou Alpha Sapphire (.3ds descriptografado, tirado do seu próprio
+# cartucho, de qualquer região) para
 # data/oras, e importa os substitutos de código aberto dos arquivos de sistema do 3DS (fonte, Mii...) do Azahar.
 # Uso: sh 03_extrair_jogo.sh "/caminho/para/Pokemon Omega Ruby.3ds"
 set -e
@@ -13,16 +14,26 @@ esac
 cd "$WORK/3dsrecomp"
 python3 tools/extract.py "$DUMP" data/oras --no-unpack
 ls -la data/oras
-# o porte foi feito para Omega Ruby (EUA, Rev 2, ID 000400000011C400): código com este SHA-1
+# qual jogo e qual região (ID do título e bits de região do ícone SMDH)
+. "$(cd "$(dirname "$0")" && pwd)/jogo.sh"
+REG=$(od -An -tu4 -j $((0x2018)) -N4 data/oras/exefs/icon.bin 2>/dev/null | tr -d ' ')
+REGIAO=""
+[ $((REG & 1)) -ne 0 ] && REGIAO="$REGIAO Japão"
+[ $((REG & 2)) -ne 0 ] && REGIAO="$REGIAO EUA"
+[ $((REG & 4)) -ne 0 ] && REGIAO="$REGIAO Europa"
+[ $((REG & 8)) -ne 0 ] && REGIAO="$REGIAO Austrália"
+[ $((REG & 32)) -ne 0 ] && REGIAO="$REGIAO Coreia"
+echo "Dump reconhecido: Pokémon $JOGO (ID $TID, região:${REGIAO:- livre})."
 if sha1sum data/oras/code.bin | grep -q "^f0a007360be0e6ea096bb0518cef52c93cf4e165"; then
-  echo "Dump reconhecido: Pokémon Omega Ruby (EUA, Rev 2)."
+  echo "Versão testada: Omega Ruby EUA Rev 2."
 else
-  echo "AVISO: esta ROM não é o Omega Ruby USA Rev 2, a única versão suportada. Outras regiões e revisões não"
-  echo "são suportadas e podem não funcionar (a proteção"
-  echo "RECOMP_LOOP_BREAK do atalho usa endereços desta versão: apague essa linha do atalho se usar outra)."
+  echo "AVISO: o porte foi testado com o Omega Ruby EUA Rev 2. Esta versão deve funcionar, mas não foi testada"
+  echo "(a proteção RECOMP_LOOP_BREAK, feita para a versão testada, fica desligada nela)."
 fi
-mkdir -p games/000400000011c400
-touch games/000400000011c400/functions.txt
+echo "O idioma do jogo e do menu do porte segue a região: Japão em japonês, Coreia em coreano; as outras em inglês"
+echo "(para outro idioma, ponha RECOMP_LANGUAGE no atalho: 2 francês, 3 alemão, 4 italiano, 5 espanhol)."
+mkdir -p "games/$TID"
+touch "games/$TID/functions.txt"
 
 # arquivos de sistema (substitutos de código aberto do Azahar)
 if [ ! -d "$WORK/azahar" ]; then

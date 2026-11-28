@@ -1,11 +1,131 @@
+diff --git a/runtime/audio/dsp_core.cpp b/runtime/audio/dsp_core.cpp
+index cd846a0..19e66bf 100644
+--- a/runtime/audio/dsp_core.cpp
++++ b/runtime/audio/dsp_core.cpp
+@@ -119,7 +119,9 @@ StereoFrame generate_frame(Dsp &d) {
+     d.last_counter = counter;
+ 
+     std::array<QuadFrame, 3> mixes{};
++    Source::trace_frame = d.frames, Source::trace_late = status_unread;  // (p28)
+     for (int i = 0; i < kNumSources; i++) {
++        d.sources[i].idx = i;
+         s16 coeffs[16];
+         memcpy(coeffs, rd.adpcm_coeffs[i], sizeof(coeffs));
+         SourceStatus s = d.sources[i].tick(rd.source_config[i], coeffs, status_unread);
+@@ -127,6 +129,38 @@ StereoFrame generate_frame(Dsp &d) {
+         for (int m = 0; m < 3; m++) d.sources[i].mix_into(mixes[m], m);
+     }
+ 
++    {  // (p29) voices in step (the music's two channels): one that falls behind jumps to where its pair is
++        static const bool on = !getenv("RECOMP_DSP_PAIRSYNC") || atoi(getenv("RECOMP_DSP_PAIRSYNC")) != 0;
++        static int score[kNumSources][kNumSources];  // frames the two played the same id at the same place
++        for (int i = 0; on && i < kNumSources; i++) {
++            Source &a = d.sources[i];
++            if (!a.streaming()) continue;
++            for (int j = i + 1; j < kNumSources; j++) {
++                Source &b = d.sources[j];
++                if (!b.streaming() || a.cur_len() != b.cur_len()) continue;
++                int &sc = score[i][j];
++                if (a.cur_id() == b.cur_id()) {
++                    if ((a.cur_pos() > b.cur_pos() ? a.cur_pos() - b.cur_pos() : b.cur_pos() - a.cur_pos()) <= 8)
++                        sc = std::min(sc + 1, 2000);
++                    continue;
++                }
++                if (sc < 50) continue;  // (not a pair: ~0.25 s in step first)
++                const s16 ahead = (s16)(u16)(a.cur_id() - b.cur_id());  // > 0: a is ahead
++                if (ahead == 0 || ahead > 8 || ahead < -8) {
++                    sc = 0;
++                    continue;
++                }
++                Source &lead = ahead > 0 ? a : b, &late = ahead > 0 ? b : a;
++                const u16 from = late.cur_id();
++                if (late.queued(lead.cur_id()) && late.skip_to(lead.cur_id(), lead.cur_pos()))
++                    LOG("dsp: voices s%d/s%d out of step: s%d jumped from id %u to %u\n", i, j, ahead > 0 ? j : i,
++                        (unsigned)from, (unsigned)lead.cur_id());
++                else
++                    sc = std::max(sc - 10, 0);
++            }
++        }
++    }
++
+     d.mixer.tick(rd.dsp_config, rd.intermediate, wr.intermediate, mixes);
+     DspStatusBlock status{};
+     memcpy(&wr.dsp_status, &status, sizeof(status));
+diff --git a/runtime/audio/dsp_hle.h b/runtime/audio/dsp_hle.h
+index f1ef55b..13b3995 100644
+--- a/runtime/audio/dsp_hle.h
++++ b/runtime/audio/dsp_hle.h
+@@ -66,6 +66,22 @@ public:
+     SourceStatus tick(SourceConfig &cfg, const s16 coeffs[16], bool status_unread);
+     void mix_into(QuadFrame &dst, int mix);
+     const StereoFrame &output() const { return frame; }
++    // (p28) RECOMP_DSP_TRACE: this voice's number and the DSP frame, for the log
++    int idx = 0;
++    static inline unsigned long long trace_frame = 0;
++    static inline bool trace_late = false;
++    static bool tracing();
++    // (p29) two voices that play one stream (the music's left and right): the one left behind catches up
++    bool streaming() const { return st.enabled && st.have_buffer && st.cur_length >= 4096; }
++    u16 cur_id() const { return st.current_buffer_id; }
++    u32 cur_pos() const { return st.pos; }
++    u32 cur_len() const { return st.cur_length; }
++    bool queued(u16 id) const {
++        for (auto &b : st.queue)
++            if (b.id == id && !b.has_played) return true;
++        return false;
++    }
++    bool skip_to(u16 id, u32 pos);
+ 
+ private:
+     struct Buffer {
 diff --git a/runtime/audio/host_sdl.cpp b/runtime/audio/host_sdl.cpp
-index 9c456df..fdd3b09 100644
+index 9c456df..31b8cdf 100644
 --- a/runtime/audio/host_sdl.cpp
 +++ b/runtime/audio/host_sdl.cpp
-@@ -121,6 +121,20 @@ void set_volume(float v) {
+@@ -28,6 +28,7 @@ struct Host {
+     bool playing = false;
+     double avg_queued = 0;
+     float ratio = 1.0f;
++    float speed = 1.0f;  // (p28c) the turbo
+     float volume = 1.0f;
+     FILE *dump = nullptr;
+     u32 dump_bytes = 0;
+@@ -90,9 +91,9 @@ void host_output(const Sample *samples, size_t n) {
+ 
+     if (!h.playing) {
+         if (queued >= kTargetQueued) {
+-            h.ratio = 1.0f;
++            h.ratio = h.speed;
+             h.avg_queued = queued;
+-            SDL_SetAudioStreamFrequencyRatio(h.stream, 1.0f);
++            SDL_SetAudioStreamFrequencyRatio(h.stream, h.ratio);
+             SDL_ResumeAudioStreamDevice(h.stream);
+             h.playing = true;
+         }
+@@ -102,7 +103,7 @@ void host_output(const Sample *samples, size_t n) {
+     // The device drains in bursts, so steer on a slow average of the queue level.
+     h.avg_queued += (queued - h.avg_queued) * 0.01;
+     const double err = (h.avg_queued - kTargetQueued) / kTargetQueued;
+-    const float want = 1.0f + std::clamp((float)(err * 0.02), -kMaxRatioDelta, kMaxRatioDelta);
++    const float want = h.speed * (1.0f + std::clamp((float)(err * 0.02), -kMaxRatioDelta, kMaxRatioDelta));
+     if (std::fabs(want - h.ratio) > 0.0005f) {
+         h.ratio = want;
+         SDL_SetAudioStreamFrequencyRatio(h.stream, h.ratio);
+@@ -121,6 +122,31 @@ void set_volume(float v) {
      if (h.stream) SDL_SetAudioStreamGain(h.stream, v);
  }
  
++void set_speed(int pct) {  // (p28c)
++    using namespace hle;
++    Host &h = host();
++    std::lock_guard lk(h.lock);
++    h.speed = std::clamp(pct, 25, 400) / 100.0f;
++    if (h.stream && h.playing) {
++        h.ratio = h.speed;
++        SDL_SetAudioStreamFrequencyRatio(h.stream, h.ratio);
++    }
++}
++
 +void set_paused(bool p) {
 +    using namespace hle;
 +    Host &h = host();
@@ -23,26 +143,115 @@ index 9c456df..fdd3b09 100644
  void init() {
      using namespace hle;
      Host &h = host();
+diff --git a/runtime/audio/source.cpp b/runtime/audio/source.cpp
+index fbd2759..253bbe9 100644
+--- a/runtime/audio/source.cpp
++++ b/runtime/audio/source.cpp
+@@ -58,10 +58,23 @@ void SourceFilters::process(StereoFrame &f) {
+ 
+ // ---- source
+ 
++bool Source::tracing() {  // (p28)
++    static const bool on = [] {
++        const char *e = getenv("RECOMP_DSP_TRACE");
++        return e && *e && *e != '0';
++    }();
++    return on;
++}
++
+ void Source::enqueue(const Buffer &b) {
+     // Lower buffer ids play first; equal ids keep their insertion order.
+     auto it = std::upper_bound(st.queue.begin(), st.queue.end(), b.id,
+                                [](u16 id, const Buffer &x) { return id < x.id; });
++    if (tracing() && it != st.queue.end() && !b.has_played && b.length >= 4096) {  // (p28)
++        std::string ids;
++        for (auto &x : st.queue) ids += " " + std::to_string(x.id);
++        LOG("dspt f%llu s%d ooo id=%u before%s\n", trace_frame, idx, b.id, ids.c_str());
++    }
+     st.queue.insert(it, b);
+ }
+ 
+@@ -69,6 +82,11 @@ void Source::parse_config(SourceConfig &cfg, const s16 coeffs[16]) {
+     const u32 d = cfg.dirty;
+     if (!d) return;
+ 
++    if (tracing() && (d & (SRC_RESET | SRC_PARTIAL_RESET | SRC_ENABLE_DIRTY)) &&
++        (st.cur_length >= 4096 || cfg.length >= 4096))  // (p28)
++        LOG("dspt f%llu s%d %s%s%s en=%d->%d cur=%u pos=%u q=%zu\n", trace_frame, idx, d & SRC_RESET ? "reset " : "",
++            d & SRC_PARTIAL_RESET ? "preset " : "", d & SRC_ENABLE_DIRTY ? "enable" : "", (int)st.enabled,
++            (int)cfg.enable, st.current_buffer_id, st.pos, st.queue.size());
+     if (d & SRC_RESET) reset();
+     if (d & SRC_PARTIAL_RESET) st.queue.clear();
+     if (d & SRC_ENABLE_DIRTY) st.enabled = cfg.enable != 0;
+@@ -161,6 +179,18 @@ void Source::parse_config(SourceConfig &cfg, const s16 coeffs[16]) {
+     cfg.dirty = 0;
+ }
+ 
++bool Source::skip_to(u16 id, u32 pos) {  // (p29)
++    size_t i = 0;
++    while (i < st.queue.size() && !(st.queue[i].id == id && !st.queue[i].has_played)) i++;
++    if (i == st.queue.size()) return false;
++    st.queue.erase(st.queue.begin(), st.queue.begin() + i);  // (the buffers in between: as if played)
++    if (!dequeue()) return false;
++    st.pos = std::min(pos, st.cur_length);
++    st.have_buffer = st.pos < st.cur_length;
++    st.buffer_update = true;
++    return true;
++}
++
+ bool Source::dequeue() {
+     if (st.queue.empty()) return false;
+     Buffer b = st.queue.front();
+@@ -204,6 +234,9 @@ bool Source::dequeue() {
+     st.last_buffer_id = 0;
+     st.buffer_update = b.from_queue && !b.has_played;
+     st.have_buffer = st.pos < st.cur_length;
++    if (tracing() && b.length >= 4096)  // (p28)
++        LOG("dspt f%llu s%d play id=%u len=%u at=%08x q=%zu%s%s\n", trace_frame, idx, b.id, b.length, b.paddr,
++            st.queue.size(), trace_late ? " late" : "", b.has_played ? " loop" : "");
+ 
+     if (b.looping) {
+         b.has_played = true;
+@@ -243,6 +276,8 @@ void Source::generate() {
+     if (!st.have_buffer) {
+         if (dequeue()) return;
+         // Nothing left to play: the source turns itself off.
++        if (tracing() && st.cur_length >= 4096)  // (p28)
++            LOG("dspt f%llu s%d dry last=%u%s\n", trace_frame, idx, st.current_buffer_id, trace_late ? " late" : "");
+         st.enabled = false;
+         st.buffer_update = true;
+         st.last_buffer_id = st.current_buffer_id;
+@@ -284,6 +319,8 @@ SourceStatus Source::tick(SourceConfig &cfg, const s16 coeffs[16], bool status_u
+     // its buffer change must not be lost: the application retires the buffers it gave the DSP only on a
+     // change, so a lost "queue ran dry" (current 0, last played) leaves them queued for good (Hey! Pikmin's
+     // stream player then recycles one still in the voice's list, which loops the list).
++    if (tracing() && st.buffer_update && status_unread && st.reported_update)  // (p28)
++        LOG("dspt f%llu s%d merge cur=%u last=%u\n", trace_frame, idx, st.current_buffer_id, st.last_buffer_id);
+     const bool update = st.buffer_update || (status_unread && st.reported_update);
+     s.current_buffer_id_dirty = update ? 1 : 0;
+     st.reported_update = update;
 diff --git a/runtime/audio_iface.h b/runtime/audio_iface.h
-index 4b6e321..84ba324 100644
+index 4b6e321..4767aec 100644
 --- a/runtime/audio_iface.h
 +++ b/runtime/audio_iface.h
-@@ -12,5 +12,6 @@ std::vector<u8> pipe_read(u32 pipe, u32 size);       // ReadPipe / ReadPipeIfPos
+@@ -12,5 +12,7 @@ std::vector<u8> pipe_read(u32 pipe, u32 size);       // ReadPipe / ReadPipeIfPos
  u32 pipe_readable(u32 pipe);                         // GetPipeReadableSize
  u16 recv_data(u32 reg);                              // RecvData: 0 when on, 1 when off/asleep
  void set_volume(float v);  // host output gain (0..1), from the in-game menu
 +void set_paused(bool p);   // the menu is open: the output stops now (what is queued plays after)
++void set_speed(int pct);   // (p28c) the game's speed: the output plays that much faster
  bool tick();  // one audio frame (160 samples at 32728 Hz); true if the DSP is running (-> interrupt)
  }  // namespace audio
 diff --git a/runtime/audio_weak.cpp b/runtime/audio_weak.cpp
-index 940eb5a..fd884be 100644
+index 940eb5a..131236d 100644
 --- a/runtime/audio_weak.cpp
 +++ b/runtime/audio_weak.cpp
-@@ -10,6 +10,7 @@ static std::vector<u8> pipe2;
+@@ -10,6 +10,8 @@ static std::vector<u8> pipe2;
  static bool on;
  
  __attribute__((weak)) void init() {}
 +__attribute__((weak)) void set_paused(bool) {}
++__attribute__((weak)) void set_speed(int) {}
  
  __attribute__((weak)) bool pipe_write(u32 pipe, const u8 *data, u32 size) {
      if (pipe != 2 || size < 1) return false;
@@ -335,7 +544,7 @@ index 0000000..7046eae
 +
 +}  // namespace framegen
 diff --git a/runtime/frontend.cpp b/runtime/frontend.cpp
-index 729fe9d..4e3865c 100644
+index 729fe9d..510aa35 100644
 --- a/runtime/frontend.cpp
 +++ b/runtime/frontend.cpp
 @@ -8,13 +8,21 @@
@@ -411,7 +620,30 @@ index 729fe9d..4e3865c 100644
  constexpr int kTouchLayout = kLayouts - 1;
  static int layout;
  static bool touch_single;  // the touch layout shows one screen at a time (a wide window)
-@@ -605,25 +632,309 @@ static const u32 *bottom_stats(const u32 *img, int w, int h, int &pitch) {
+@@ -311,6 +338,11 @@ void frontend_init() {
+         SDL_JoystickID *ids = SDL_GetGamepads(&n);
+         if (n > 0) pad = SDL_OpenGamepad(ids[0]);
+         SDL_free(ids);
++        if (pad) {  // (p27b) which mapping SDL uses
++            char *m = SDL_GetGamepadMapping(pad);
++            LOG("frontend: gamepad \"%s\": %s\n", SDL_GetGamepadName(pad), m ? m : "(no mapping)");
++            SDL_free(m);
++        }
+     }
+     if (const char *s = getenv("RECOMP_SCALE")) scale = atoi(s);
+     layout = std::clamp(g_settings.layout, 0, frontend_layout_count() - 1);
+@@ -415,6 +447,10 @@ extern std::string g_start_game;  // main.cpp: (multi-game app) the game playing
+ #endif
+     LOG("frontend: restarting\n");
+     unsetenv("RECOMP_INPUT");  // a test script runs once
++    if (const char *e = getenv("RECOMP_RESTART_EXIT"); e && atoi(e) > 0) {  // (p30) the launch script opens it again
++        fflush(nullptr);
++        rt_exit(atoi(e));
++    }
+     if (const std::string exe = platform::exe_path(); !exe.empty()) execv(exe.c_str(), g_argv);
+     FATAL("cannot restart: %s\n", strerror(errno));
+ }
+@@ -605,25 +641,309 @@ static const u32 *bottom_stats(const u32 *img, int w, int h, int &pitch) {
  // A screen's new picture (rows `pitch` pixels apart) into its streaming texture, written where the renderer takes it
  // from: SDL_UpdateTexture goes through a staging texture, which costs the Metal renderer several ms for a
  // high-resolution picture.
@@ -724,7 +956,7 @@ index 729fe9d..4e3865c 100644
      const u64 ver = !fb ? 0 : gpu::use_display_image(fb, f.stride, screen ? 320 : 400, hires.tex ? shown[screen] : 0, [&](const gpu::ScreenImage &si) {
          int pitch = si.pitch;
          const u32 *img = screen == 1 ? bottom_stats(si.px, si.w, si.h, pitch) : si.px;
-@@ -655,13 +966,37 @@ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires,
+@@ -655,13 +975,37 @@ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires,
              hires.w = si.w;
              hires.h = si.h;
          }
@@ -764,7 +996,7 @@ index 729fe9d..4e3865c 100644
      convert_fb(f, width, buf);
      int pitch = width;
      const u32 *pic = screen == 1 ? bottom_stats(buf, width, 240, pitch) : buf;  // (opaque: no alpha in guest memory)
-@@ -1116,15 +1451,18 @@ static void present() {
+@@ -1116,15 +1460,18 @@ static void present() {
      // faster than the 3DS: draw at most every 12 ms (a display shows no more), except the frames being captured
      static auto last_drawn = steady_clock::now();
      const auto t = steady_clock::now();
@@ -784,7 +1016,29 @@ index 729fe9d..4e3865c 100644
      gpu::present_images_done();
      {
          const double ms = std::chrono::duration<double, std::milli>(steady_clock::now() - t).count();
-@@ -1484,10 +1822,23 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
+@@ -1350,8 +1697,8 @@ static u32 host_input(float &rsx, float &rsy) {
+         }
+     if (!pad) return h;
+     const std::pair<SDL_GamepadButton, u32> btns[] = {
+-        {SDL_GAMEPAD_BUTTON_EAST, H_A}, {SDL_GAMEPAD_BUTTON_SOUTH, H_B}, {SDL_GAMEPAD_BUTTON_NORTH, H_X},
+-        {SDL_GAMEPAD_BUTTON_WEST, H_Y}, {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, H_L},
++        {SDL_GAMEPAD_BUTTON_EAST, H_A}, {SDL_GAMEPAD_BUTTON_SOUTH, H_B}, {SDL_GAMEPAD_BUTTON_WEST, H_X},
++        {SDL_GAMEPAD_BUTTON_NORTH, H_Y}, {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, H_L},  // (p30)
+         {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, H_R}, {SDL_GAMEPAD_BUTTON_START, H_START},
+         {SDL_GAMEPAD_BUTTON_BACK, H_BACK}, {SDL_GAMEPAD_BUTTON_DPAD_UP, H_DUP},
+         {SDL_GAMEPAD_BUTTON_DPAD_DOWN, H_DDOWN}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, H_DLEFT},
+@@ -1473,8 +1820,8 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
+         auto btn = [&](SDL_GamepadButton b) { return SDL_GetGamepadButton(pad, b); };
+         if (btn(SDL_GAMEPAD_BUTTON_EAST)) buttons |= BTN_A;
+         if (btn(SDL_GAMEPAD_BUTTON_SOUTH)) buttons |= BTN_B;
+-        if (btn(SDL_GAMEPAD_BUTTON_NORTH)) buttons |= BTN_X;
+-        if (btn(SDL_GAMEPAD_BUTTON_WEST)) buttons |= BTN_Y;
++        if (btn(SDL_GAMEPAD_BUTTON_WEST)) buttons |= BTN_X;  // (p30) the RG DS's X (SDL's west) is the 3DS's X
++        if (btn(SDL_GAMEPAD_BUTTON_NORTH)) buttons |= BTN_Y;
+         if (btn(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) buttons |= BTN_L;
+         if (btn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) buttons |= BTN_R;
+         if (btn(SDL_GAMEPAD_BUTTON_START)) buttons |= BTN_START;
+@@ -1484,13 +1831,43 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
          if (btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) buttons |= BTN_LEFT;
          if (btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) buttons |= BTN_RIGHT;
          // (while aiming the triggers fire (L) and play R, as the shoulders do: a shooter's hands)
@@ -794,6 +1048,8 @@ index 729fe9d..4e3865c 100644
          if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) buttons |= aiming ? BTN_L : BTN_ZR;
          int ax = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX), ay = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
 -        if (abs(ax) > 4000 || abs(ay) > 4000) {
++        if (g_settings.stick_skew)  // (p27e) a stick whose X follows its Y: straight up went up and to the left
++            ax = std::clamp(ax - ay * g_settings.stick_skew / 100, -32768, 32767);
 +        // RECOMP_STICK_GAIN (radial gain, 1 = linear) and RECOMP_STICK_DEADZONE (0-32767): a stick that reaches
 +        // the circle pad's edge sooner (handhelds' short sticks); without them, the old per-axis 4000 dead zone
 +        // (p26: the menu's Controls page; the variables give the starting values)
@@ -810,7 +1066,25 @@ index 729fe9d..4e3865c 100644
              cx = (s16)(ax * 156 / 32767);
              cy = (s16)(-ay * 156 / 32767);
          }
-@@ -1633,7 +1984,7 @@ static void audio_thread() {
++        {  // (p30) the stick evened out over stick_smooth ms; let go, it stops at once
++            static float fx_s = 0, fy_s = 0;
++            static Uint64 last_ns = 0;
++            const Uint64 now_ns = SDL_GetTicksNS();
++            const int tau = g_settings.stick_smooth;
++            if (tau > 0 && last_ns && (cx || cy) && (fx_s != 0 || fy_s != 0)) {  // (from rest: no ramp)
++                const float dt = (float)(now_ns - last_ns) / 1e6f;
++                const float a = 1.0f - std::exp(-std::min(dt, 100.0f) / (float)tau);
++                fx_s += (cx - fx_s) * a, fy_s += (cy - fy_s) * a;
++                cx = (s16)std::lround(fx_s), cy = (s16)std::lround(fy_s);
++            } else {
++                fx_s = cx, fy_s = cy;
++            }
++            last_ns = now_ns;
++        }
+     }
+     for (auto &e : script)
+         if (frame_count >= e.frame && frame_count < e.frame + e.dur) {
+@@ -1633,7 +2010,7 @@ static void audio_thread() {
      platform::set_thread_interactive();
      auto next = steady_clock::now();
      for (;;) {
@@ -819,7 +1093,7 @@ index 729fe9d..4e3865c 100644
          std::this_thread::sleep_until(next);
          if (paused) {
              next = steady_clock::now();
-@@ -1647,6 +1998,50 @@ void watch_init();
+@@ -1647,6 +2024,50 @@ void watch_init();
  void watch_report();
  void watch_poll();
  
@@ -870,7 +1144,7 @@ index 729fe9d..4e3865c 100644
  void frontend_run() {
      parse_script();
      watch_init();
-@@ -1654,9 +2049,18 @@ void frontend_run() {
+@@ -1654,9 +2075,18 @@ void frontend_run() {
      if (!det) {
          std::thread(audio_thread).detach();
          std::thread(hid_thread).detach();
@@ -889,7 +1163,7 @@ index 729fe9d..4e3865c 100644
      auto next_vblank = steady_clock::now() + frame;
      auto next_time = steady_clock::now();
      u64 max_frames = 0;
-@@ -1667,12 +2071,23 @@ void frontend_run() {
+@@ -1667,12 +2097,23 @@ void frontend_run() {
              det_frame_wait();
          } else {
              if (now < next_vblank) {
@@ -914,7 +1188,7 @@ index 729fe9d..4e3865c 100644
                  (kernel::guest_busy() || kernel::gsp_gx_pending())) {
                  std::this_thread::sleep_for(microseconds(100));
                  continue;
-@@ -1772,6 +2187,18 @@ void frontend_run() {
+@@ -1772,6 +2213,18 @@ void frontend_run() {
                  continue;
              }
              if (menu::handle_event(ev)) continue;
@@ -933,7 +1207,7 @@ index 729fe9d..4e3865c 100644
              if (touch::enabled()) {  // fingers; the mouse events iOS makes from them were only for the menu
                  if (!menu::is_open() && !menu::keyboard_open() && touch::handle_event(ev)) continue;
                  if (((ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) && ev.button.which == SDL_TOUCH_MOUSEID) ||
-@@ -1858,19 +2285,27 @@ void frontend_run() {
+@@ -1858,19 +2311,35 @@ void frontend_run() {
              }
          }
          if (touch::take_menu()) menu::toggle();
@@ -960,11 +1234,19 @@ index 729fe9d..4e3865c 100644
 -        if (const int v = g_settings.speed <= 100 && !det && !getenv("RECOMP_NOVSYNC") && !window_hidden &&
 +        frame = nanoseconds(16715000ll * 100 / speed_now());
 +        kernel::set_clock_speed((u32)speed_now());
++        {  // (p28c) the frame skipping and the sound follow the speed (the turbo)
++            static int told = 100;
++            if (speed_now() != told) {
++                told = speed_now();
++                gpu::frameskip_set_speed(told);
++                audio::set_speed(told);
++            }
++        }
 +        if (const int v = speed_now() <= 100 && !det && !getenv("RECOMP_NOVSYNC") && !window_hidden &&
                            steady_clock::now() >= vsync_held_until;
              v != vsync) {
              vsync = v;
-@@ -1891,7 +2326,12 @@ void frontend_run() {
+@@ -1891,7 +2360,12 @@ void frontend_run() {
                  std::lock_guard<std::mutex> lk(input_m);
                  input_now = {b, cx, cy, touch, tx, ty, sx, sy};
              }
@@ -978,7 +1260,7 @@ index 729fe9d..4e3865c 100644
              profile::update();
              uiview::keep_filling(renderer);
              update_touch_layout();
-@@ -1933,16 +2373,21 @@ void frontend_run() {
+@@ -1933,16 +2407,21 @@ void frontend_run() {
              constexpr u64 kFramesPerSecond = 60;  // (deterministic mode: the shared page's clock once a second)
              if (det ? frame_count % kFramesPerSecond == 0 : now >= next_time) {
                  update_shared_page_time();
@@ -1690,7 +1972,7 @@ index 69f8098..53e1e4f 100644
 +
  }  // namespace gpu
 diff --git a/runtime/gpu/transfer.cpp b/runtime/gpu/transfer.cpp
-index ab749c5..47e8cc6 100644
+index ab749c5..4c0d135 100644
 --- a/runtime/gpu/transfer.cpp
 +++ b/runtime/gpu/transfer.cpp
 @@ -1,7 +1,12 @@
@@ -1706,7 +1988,7 @@ index ab749c5..47e8cc6 100644
  
  #include "gpu/pica.h"
  
-@@ -20,8 +25,90 @@ static void fill_pattern(u8 *s, u32 len, const u8 *pattern, u32 n) {
+@@ -20,8 +25,95 @@ static void fill_pattern(u8 *s, u32 len, const u8 *pattern, u32 n) {
      }
  }
  
@@ -1722,6 +2004,7 @@ index ab749c5..47e8cc6 100644
 +    return e ? atof(e) : 24.0;
 +}();
 +double fs_last = 0, fs_avg = 0;
++std::atomic<int> frameskip_speed{100};  // (p28c) the game's speed (%), from the frontend
 +double drawn = 0;  // (GX thread) average GX work of the frames drawn (ms)
 +double fs_work = 0;  // (GX thread) this frame's command list time (ms)
 +unsigned long fs_frames = 0, fs_skipped = 0;
@@ -1757,19 +2040,22 @@ index ab749c5..47e8cc6 100644
 +        // the share of frames to skip so that the average fits in a 3DS frame (33.4 ms): a frame drawn costs
 +        // C = GX work + the game's logic, a skipped one ~11 ms; spread out by an accumulator (1 in 7, 1 in 4, ...)
 +        static const double logic = getenv("GPU_FRAMESKIP_LOGIC") ? atof(getenv("GPU_FRAMESKIP_LOGIC")) : 9.0;
-+        const double C = drawn + logic, S = 11.0;
-+        const double est = C > 34.0 ? std::min((C - 33.4) / (C - S), 2.0 / 3.0) : 0.0;
++        // (p28c) the turbo: a 3DS frame lasts 33.4 ms * 100 / speed, and up to 3 frames in 4 may be skipped
++        const double speed = std::max(100, frameskip_speed.load()) / 100.0, T = 33.4 / speed;
++        const double cap = speed > 1.01 ? 0.75 : 2.0 / 3.0;
++        const double C = drawn + logic / speed, S = 11.0 / speed;
++        const double est = C > T + 0.6 ? std::min((C - T) / std::max(1.0, C - S), cap) : 0.0;
 +        // and by the game's real pace (whatever is slow: the GPU, waits): below 30 fps the share climbs slowly,
 +        // with room to spare it comes down
 +        static double ctl;
 +        if (dt > 100 || drawn < 15.0) ctl = 0;  // (a load, a menu: not the drawing)
-+        else if (fs_avg > 34.5) ctl = std::min(ctl + 0.02 * (fs_avg - 33.6) / 33.4, 2.0 / 3.0);
-+        else if (fs_avg < 33.9) ctl = std::max(ctl - 0.01, 0.0);
++        else if (fs_avg > T + 1.1) ctl = std::min(ctl + 0.02 * (fs_avg - T - 0.2) / T, cap);
++        else if (fs_avg < T + 0.5) ctl = std::max(ctl - 0.01, 0.0);
 +        const double share = std::max(est, ctl);
 +        static double acc;
 +        acc += share;
 +        fs_skip = false;
-+        if (acc >= 1.0 && fs_run < (share > 0.5 ? 2 : 1)) fs_skip = true, acc -= 1.0;
++        if (acc >= 1.0 && fs_run < (share > 0.7 ? 3 : share > 0.5 ? 2 : 1)) fs_skip = true, acc -= 1.0;
 +        if (acc > 2.0) acc = 2.0;  // (no debt piling up)
 +        if (share == 0.0) acc = 0.0;
 +    }
@@ -1781,6 +2067,7 @@ index ab749c5..47e8cc6 100644
 +}
 +}  // namespace
 +bool frameskip_now() { return fs_skip; }
++void frameskip_set_speed(int pct) { frameskip_speed = pct; }  // (p28c)
 +void frameskip_note_work(double ms) { fs_work += ms; }
 +static u32 fs_bottom = 0xffffffff;  // the bottom screen's render target (input of its transfer)
 +u32 frameskip_bottom_rt() { return fs_bottom; }
@@ -1797,7 +2084,7 @@ index ab749c5..47e8cc6 100644
      ensure_init();
      u8 *s = pptr(start), *e = pptr(end - 1);
      if (!s || !e || end <= start) {
-@@ -33,9 +120,11 @@ void memory_fill(u32 start, u32 end, u32 value, u32 control) {
+@@ -33,9 +125,11 @@ void memory_fill(u32 start, u32 end, u32 value, u32 control) {
      hw_poll();
      hw_guest_prewrite(start, len);
      const u8 pattern[4] = {(u8)value, (u8)(value >> 8), (u8)(value >> 16), (u8)(value >> 24)};  // little-endian
@@ -1810,7 +2097,7 @@ index ab749c5..47e8cc6 100644
  }
  
  namespace {
-@@ -173,6 +262,24 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+@@ -173,6 +267,24 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
      const u32 in_w = in_dims & 0xffff, in_h = in_dims >> 16;
      const u32 out_w0 = out_dims & 0xffff, out_h0 = out_dims >> 16;
      if (!in_w || !in_h || !out_w0 || !out_h0) return;
@@ -1835,7 +2122,7 @@ index ab749c5..47e8cc6 100644
      const bool flip = flags & 1, crop = (flags >> 2) & 1;
      const u32 in_fmt = (flags >> 8) & 7, out_fmt = (flags >> 12) & 7;
      const u32 scaling = (flags >> 24) & 3;
-@@ -182,7 +289,10 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+@@ -182,7 +294,10 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
      }
      const u32 ibpp = pixel_bytes(in_fmt), obpp = pixel_bytes(out_fmt);
      if (flip && crop) out_paddr += (in_w - out_w0) * (out_h0 - 1) * obpp;
@@ -1847,7 +2134,7 @@ index ab749c5..47e8cc6 100644
      raster_flush_touching(out_paddr, out_w0 * out_h0 * obpp);
      hw_poll();
      const u8 *src = pptr(in_paddr);
-@@ -196,8 +306,8 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+@@ -196,8 +311,8 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
      const u32 out_w = out_w0 >> hs, out_h = out_h0 >> vs;
      // from a render target the GPU is still drawing: finished asynchronously
      if (hw_defer_transfer(in_paddr, out_paddr, in_dims, out_dims, flags, out_w * out_h * obpp)) return;
@@ -2532,16 +2819,17 @@ index f02f23e..14adaf6 100644
      if (r->h < h) r = grow(*r, h);
      return r != nullptr;
 diff --git a/runtime/gpu_iface.h b/runtime/gpu_iface.h
-index 168d211..51ccad2 100644
+index 168d211..0e374c3 100644
 --- a/runtime/gpu_iface.h
 +++ b/runtime/gpu_iface.h
-@@ -11,6 +11,9 @@ void init();
+@@ -11,6 +11,10 @@ void init();
  void process_command_list(u32 paddr, u32 size_bytes);
  void memory_fill(u32 start_paddr, u32 end_paddr, u32 value, u32 control);
  void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags);
 +// (GPU_FRAMESKIP) the framebuffer's last image is from a skipped frame: keep showing the screen as it is
 +bool display_skipped(u32 fb_paddr);
 +unsigned long frames_done();  // (GPU_FRAMESKIP) frames of the top screen the game finished, drawn or skipped
++void frameskip_set_speed(int pct);  // (p28c) the turbo
  void invalidate_memory(u32 paddr, u32 size);
  void vblank();  // (any thread) a new frame: see gpu/gpu.h
  bool save_state(const char *path);
@@ -2606,11 +2894,15 @@ index c31d0b5..52272e7 100644
          // (rt_preempt_flag stays set: every backward branch comes here and counts as guest time)
          static u32 left = kDetBranchesPerStep;  // (only the running thread executes guest code)
 diff --git a/runtime/menu.cpp b/runtime/menu.cpp
-index 74c7878..15b71a4 100644
+index 74c7878..665ec3e 100644
 --- a/runtime/menu.cpp
 +++ b/runtime/menu.cpp
-@@ -7,6 +7,8 @@
+@@ -5,8 +5,12 @@
+ #include "menu.h"
+ 
  #include <algorithm>
++#include <cctype>
++#include <cstring>
  #include <cmath>
  #include <ctime>
 +#include <filesystem>
@@ -2618,7 +2910,15 @@ index 74c7878..15b71a4 100644
  #include <functional>
  #include <map>
  #include <string>
-@@ -36,6 +38,7 @@ SDL_Renderer *ren;
+@@ -26,6 +30,7 @@
+ 
+ namespace kernel {
+ std::string save_root();  // (kernel.h clashes with MacTypes.h)
++int config_language();  // (p31)
+ }
+ 
+ namespace menu {
+@@ -36,6 +41,7 @@ SDL_Renderer *ren;
  bool open_ = false;
  constexpr const char *kDevice = TARGET_OS_IOS ? "device" : TARGET_OS_OSX ? "Mac" : "computer";  // whose clock the 3DS clock follows
  float fps = 0;
@@ -2626,7 +2926,7 @@ index 74c7878..15b71a4 100644
  
  // ---- text
  struct Text {
-@@ -64,7 +67,7 @@ struct Row {
+@@ -64,7 +70,7 @@ struct Row {
      std::function<void()> activate;   // action rows
      bool header = false;              // section title, not selectable
  };
@@ -2635,7 +2935,222 @@ index 74c7878..15b71a4 100644
  struct Level {
      Page page;
      int sel = 0;
-@@ -181,6 +184,59 @@ void shift_clock(int tm::*field, int dir) {
+@@ -80,8 +86,204 @@ std::string toast;
+ Uint64 toast_until;
+ int msaa_at_launch, aniso_at_launch;  // the values the GPU backend started with
+ 
++// (p31) the menu in the game's language when the region has one of its own (Japanese, Korean): English text looked
++// up whole; a few beginnings ("Backup ", "Warm ", "Battery ") are swapped and the rest kept
++const std::map<std::string, std::string> *tr_table() {
++    static const std::map<std::string, std::string> ja = {
++        {"Resume", "ゲームに戻る"},
++        {"Saves", "セーブ"},
++        {"Image & colors", "画像と色"},
++        {"Graphics", "グラフィック"},
++        {"Controls", "操作"},
++        {"FPS counter", "FPS表示"},
++        {"Volume", "音量"},
++        {"Muted", "ミュート"},
++        {"On", "オン"},
++        {"Off", "オフ"},
++        {"Restart to apply the graphics changes", "再起動してグラフィックの変更を反映"},
++        {"Restart game", "ゲームを再起動"},
++        {"Quit", "終了"},
++        {"Current save", "現在のセーブ"},
++        {"No save yet", "セーブはまだありません"},
++        {"The game saves by itself; this is the data it keeps.", "ゲームが自分でセーブします。これがそのデータです。"},
++        {"Back up now", "今すぐバックアップ"},
++        {"Back up at each launch", "起動ごとにバックアップ"},
++        {"Keeps the last 3 automatic copies.", "自動コピーは最新の3つを残します。"},
++        {"Delete save…", "セーブを削除…"},
++        {"No backups yet", "バックアップはまだありません"},
++        {"Backups", "バックアップ"},
++        {"Backed up", "バックアップしました"},
++        {"Nothing to back up", "バックアップするものがありません"},
++        {"Could not delete the save", "セーブを削除できませんでした"},
++        {"Could not restore the backup", "バックアップを戻せませんでした"},
++        {"Backup deleted", "バックアップを削除しました"},
++        {"Could not delete it", "削除できませんでした"},
++        {"Restore this backup…", "このバックアップを戻す…"},
++        {"Delete this backup…", "このバックアップを削除…"},
++        {"Restart the game? Progress since its last save is lost.", "ゲームを再起動しますか？最後のセーブ以降の進行は失われます。"},
++        {"Quit? Progress since the game's last save is lost.", "終了しますか？最後のセーブ以降の進行は失われます。"},
++        {"Delete the current save and restart the game? A copy is kept in the backups.", "現在のセーブを削除してゲームを再起動しますか？コピーはバックアップに残ります。"},
++        {"Replace the current save with this backup and restart the game? The current save is backed up first.", "このバックアップで現在のセーブを置き換えて再起動しますか？現在のセーブは先にバックアップされます。"},
++        {"Delete this backup? This cannot be undone.", "このバックアップを削除しますか？元に戻せません。"},
++        {"Cancel", "キャンセル"},
++        {"Confirm", "決定"},
++        {"Anti-aliasing", "アンチエイリアス"},
++        {"Applies after a restart.", "再起動後に反映されます。"},
++        {"Restart now to apply", "今すぐ再起動して反映"},
++        {"The software renderer ignores these settings", "ソフトウェア描画ではこの設定は使われません"},
++        {"Color preset", "カラープリセット"},
++        {"Original", "オリジナル"},
++        {"3DS screen", "3DSの画面"},
++        {"Vivid", "鮮やか"},
++        {"Extra Vivid", "とても鮮やか"},
++        {"Cool", "クール"},
++        {"Custom", "カスタム"},
++        {"The picture changes as you go.", "選ぶとすぐに画面が変わります。"},
++        {"Saturation", "彩度"},
++        {"How strong the colors are; 100% is the game's own.", "色の強さ。100%がゲーム本来の色です。"},
++        {"Contrast", "コントラスト"},
++        {"The gap between the darks and the lights.", "暗い部分と明るい部分の差。"},
++        {"Brightness", "明るさ"},
++        {"Gamma", "ガンマ"},
++        {"Above 1.00 lightens the shadows; below, darkens them.", "1.00より上で影が明るく、下で暗くなります。"},
++        {"Color temperature", "色温度"},
++        {"Warm: yellower. Cool: bluer.", "暖色：黄色寄り。寒色：青寄り。"},
++        {"Neutral", "ニュートラル"},
++        {"Sharpness", "シャープネス"},
++        {"Low", "弱"},
++        {"Medium", "中"},
++        {"High", "強"},
++        {"Crisper edges.", "輪郭をくっきりさせます。"},
++        {"Back to the original picture", "元の画像に戻す"},
++        {"L2 turns the turbo on/off", "L2でターボのオン/オフ"},
++        {"The turbo runs the game at 150%. Off: L2 is the 3DS's ZL.", "ターボはゲームを150%で動かします。オフ：L2は3DSのZLになります。"},
++        {"Stick sensitivity", "スティックの感度"},
++        {"Reaches the edge of the circle pad sooner: walking needs a smaller push. Off: the plain stick.", "スライドパッドの端に早く届きます。歩くのに小さく倒すだけで済みます。オフ：そのままのスティック。"},
++        {"Stick smoothing", "スティックのなめらかさ"},
++        {"Evens out the stick's small jumps. Higher: smoother, a little slower to turn.", "スティックの小さなぶれを整えます。高いほどなめらかで、向きを変えるのが少し遅くなります。"},
++        {"Stick dead zone", "スティックのデッドゾーン"},
++        {"How far the stick moves before the game sees it.", "ゲームが反応するまでにスティックを倒す量。"},
++        {"Paused", "一時停止"},
++        {"Backup", "バックアップ"},
++        {"Are you sure?", "よろしいですか？"},
++        {"↑↓ choose   ←→ change   A select   B back", "↑↓ 選ぶ   ←→ 変える   A 決定   B 戻る"},
++        {"Backup ", "バックアップ "},
++        {"Warm ", "暖色 "},
++        {"Cool  ", "寒色 "},
++        {"Battery ", "バッテリー "},
++        {" (charging)", "（充電中）"},
++    };
++    static const std::map<std::string, std::string> ko = {
++        {"Resume", "게임으로 돌아가기"},
++        {"Saves", "세이브"},
++        {"Image & colors", "화면과 색"},
++        {"Graphics", "그래픽"},
++        {"Controls", "조작"},
++        {"FPS counter", "FPS 표시"},
++        {"Volume", "음량"},
++        {"Muted", "음소거"},
++        {"On", "켬"},
++        {"Off", "끔"},
++        {"Restart to apply the graphics changes", "다시 시작해서 그래픽 변경 적용"},
++        {"Restart game", "게임 다시 시작"},
++        {"Quit", "종료"},
++        {"Current save", "현재 세이브"},
++        {"No save yet", "아직 세이브가 없습니다"},
++        {"The game saves by itself; this is the data it keeps.", "게임이 스스로 저장합니다. 이것이 그 데이터입니다."},
++        {"Back up now", "지금 백업"},
++        {"Back up at each launch", "시작할 때마다 백업"},
++        {"Keeps the last 3 automatic copies.", "자동 사본은 최근 3개만 남깁니다."},
++        {"Delete save…", "세이브 삭제…"},
++        {"No backups yet", "아직 백업이 없습니다"},
++        {"Backups", "백업"},
++        {"Backed up", "백업했습니다"},
++        {"Nothing to back up", "백업할 것이 없습니다"},
++        {"Could not delete the save", "세이브를 삭제하지 못했습니다"},
++        {"Could not restore the backup", "백업을 복원하지 못했습니다"},
++        {"Backup deleted", "백업을 삭제했습니다"},
++        {"Could not delete it", "삭제하지 못했습니다"},
++        {"Restore this backup…", "이 백업 복원…"},
++        {"Delete this backup…", "이 백업 삭제…"},
++        {"Restart the game? Progress since its last save is lost.", "게임을 다시 시작할까요? 마지막 저장 이후의 진행은 사라집니다."},
++        {"Quit? Progress since the game's last save is lost.", "종료할까요? 마지막 저장 이후의 진행은 사라집니다."},
++        {"Delete the current save and restart the game? A copy is kept in the backups.", "현재 세이브를 삭제하고 게임을 다시 시작할까요? 사본은 백업에 남습니다."},
++        {"Replace the current save with this backup and restart the game? The current save is backed up first.", "이 백업으로 현재 세이브를 바꾸고 다시 시작할까요? 현재 세이브는 먼저 백업됩니다."},
++        {"Delete this backup? This cannot be undone.", "이 백업을 삭제할까요? 되돌릴 수 없습니다."},
++        {"Cancel", "취소"},
++        {"Confirm", "확인"},
++        {"Anti-aliasing", "안티에일리어싱"},
++        {"Applies after a restart.", "다시 시작한 뒤 적용됩니다."},
++        {"Restart now to apply", "지금 다시 시작해서 적용"},
++        {"The software renderer ignores these settings", "소프트웨어 렌더러는 이 설정을 쓰지 않습니다"},
++        {"Color preset", "색 프리셋"},
++        {"Original", "원본"},
++        {"3DS screen", "3DS 화면"},
++        {"Vivid", "선명하게"},
++        {"Extra Vivid", "더 선명하게"},
++        {"Cool", "쿨"},
++        {"Custom", "사용자 설정"},
++        {"The picture changes as you go.", "고르는 대로 화면이 바뀝니다."},
++        {"Saturation", "채도"},
++        {"How strong the colors are; 100% is the game's own.", "색의 세기. 100%가 게임 본래의 색입니다."},
++        {"Contrast", "대비"},
++        {"The gap between the darks and the lights.", "어두운 곳과 밝은 곳의 차이."},
++        {"Brightness", "밝기"},
++        {"Gamma", "감마"},
++        {"Above 1.00 lightens the shadows; below, darkens them.", "1.00보다 크면 그림자가 밝아지고, 작으면 어두워집니다."},
++        {"Color temperature", "색온도"},
++        {"Warm: yellower. Cool: bluer.", "따뜻하게: 노란빛. 차갑게: 푸른빛."},
++        {"Neutral", "중간"},
++        {"Sharpness", "선명도"},
++        {"Low", "약"},
++        {"Medium", "중"},
++        {"High", "강"},
++        {"Crisper edges.", "윤곽을 또렷하게 합니다."},
++        {"Back to the original picture", "원래 화면으로"},
++        {"L2 turns the turbo on/off", "L2로 터보 켜기/끄기"},
++        {"The turbo runs the game at 150%. Off: L2 is the 3DS's ZL.", "터보는 게임을 150%로 돌립니다. 끔: L2는 3DS의 ZL입니다."},
++        {"Stick sensitivity", "스틱 감도"},
++        {"Reaches the edge of the circle pad sooner: walking needs a smaller push. Off: the plain stick.", "슬라이드 패드 끝에 더 빨리 닿습니다. 조금만 밀어도 걷습니다. 끔: 그대로의 스틱."},
++        {"Stick smoothing", "스틱 부드럽게"},
++        {"Evens out the stick's small jumps. Higher: smoother, a little slower to turn.", "스틱의 작은 튐을 고릅니다. 높을수록 부드럽고, 방향 전환이 조금 느려집니다."},
++        {"Stick dead zone", "스틱 데드존"},
++        {"How far the stick moves before the game sees it.", "게임이 알아차리기 전까지 스틱이 움직이는 거리."},
++        {"Paused", "일시 정지"},
++        {"Backup", "백업"},
++        {"Are you sure?", "괜찮습니까?"},
++        {"↑↓ choose   ←→ change   A select   B back", "↑↓ 선택   ←→ 변경   A 결정   B 뒤로"},
++        {"Backup ", "백업 "},
++        {"Warm ", "따뜻하게 "},
++        {"Cool  ", "차갑게 "},
++        {"Battery ", "배터리 "},
++        {" (charging)", " (충전 중)"},
++    };
++    static const int lang = kernel::config_language();
++    return lang == 0 ? &ja : lang == 7 ? &ko : nullptr;
++}
++std::string T(const std::string &s) {
++    const auto *t = tr_table();
++    if (!t || s.empty()) return s;
++    if (auto it = t->find(s); it != t->end()) return it->second;
++    for (const char *pre : {"Backup ", "Warm ", "Battery "}) {
++        const size_t n = strlen(pre);
++        if (s.compare(0, n, pre) == 0)
++            if (auto it = t->find(pre); it != t->end()) return it->second + T(s.substr(n));
++    }
++    if (s.compare(0, 5, "Cool ") == 0 && s.size() > 5 && isdigit((unsigned char)s[5]))  // (the temperature)
++        if (auto it = t->find("Cool  "); it != t->end()) return it->second + s.substr(5);
++    if (size_t p = s.find(" (charging)"); p != std::string::npos)
++        if (auto it = t->find(" (charging)"); it != t->end()) return T(s.substr(0, p)) + it->second;
++    return s;
++}
++
++// (p30) the menu's accent: blue in Alpha Sapphire, red-rosé (#ff003b) in Omega Ruby
++SDL_Color accent_color() {
++    if (g_game.program_id == 0x000400000011C500ull) return {30, 110, 255, 255};
++    return {255, 0, 59, 255};
++}
++
+ void say(const std::string &s) {
+-    toast = s;
++    toast = T(s);  // (p31)
+     toast_until = SDL_GetTicks() + 3000;
+ }
+ void push(Page p) { stack.push_back({p, 0}); }
+@@ -90,7 +292,7 @@ void pop() {
+     else toggle();
+ }
+ void confirm(const std::string &q, std::function<void()> yes) {
+-    confirm_text = q;
++    confirm_text = T(q);  // (p31)
+     confirm_yes = std::move(yes);
+     push(CONFIRM);
+ }
+@@ -181,6 +383,62 @@ void shift_clock(int tm::*field, int dir) {
      g_settings.clock_offset = (s64)(mktime(&lt) - now);
  }
  
@@ -2643,8 +3158,11 @@ index 74c7878..15b71a4 100644
 +struct ColorPreset {
 +    int sat, con, bri, gam, temp;
 +};
-+const ColorPreset kPresets[3] = {{100, 100, 0, 100, 0}, {135, 112, 0, 100, 0}, {80, 92, 3, 100, -2}};
-+const char *const kPresetNames[4] = {"Original", "Vivid", "3DS screen", "Custom"};
++// (p30) in the player's order; 5 is Custom
++const ColorPreset kPresets[5] = {{100, 100, 0, 100, 0}, {80, 92, 3, 100, -2}, {135, 112, 0, 100, 0},
++                                 {130, 117, -4, 95, 5}, {115, 106, 0, 100, -6}};
++const char *const kPresetNames[6] = {"Original", "3DS screen", "Vivid", "Extra Vivid", "Cool", "Custom"};
++constexpr int kCustom = 5;
 +void apply_preset(int i) {
 +    Settings &s = g_settings;
 +    const ColorPreset &p = kPresets[i];
@@ -2689,69 +3207,161 @@ index 74c7878..15b71a4 100644
 +    char t[16];
 +    const time_t now = time(nullptr);
 +    strftime(t, sizeof t, "%H:%M", localtime(&now));
-+    return bat.empty() ? std::string(t) : std::string(t) + "   ·   " + bat;
++    return bat.empty() ? std::string(t) : std::string(t) + "   ·   " + T(bat);  // (p31)
 +}
 +
  std::vector<Row> rows(Page p) {
      std::vector<Row> r;
      Settings &s = g_settings;
-@@ -189,8 +245,11 @@ std::vector<Row> rows(Page p) {
+@@ -188,9 +446,14 @@ std::vector<Row> rows(Page p) {
+     case MAIN:
          r.push_back({"Resume", "", "", nullptr, [] { toggle(); }});
          r.push_back({"Saves", "", "", nullptr, [] { push(SAVES); }});
-         r.push_back({"Clock", clock_text("%d %b %Y %H:%M"), "", nullptr, [] { push(CLOCK); }});
-+        r.push_back({"Image & colors", kPresetNames[std::clamp(s.color_preset, 0, 3)], "", nullptr, [] { push(IMAGE); }});
+-        r.push_back({"Clock", clock_text("%d %b %Y %H:%M"), "", nullptr, [] { push(CLOCK); }});
++        r.push_back({"Image & colors", kPresetNames[std::clamp(s.color_preset, 0, kCustom)], "", nullptr, [] { push(IMAGE); }});
          r.push_back({"Graphics", "", "", nullptr, [] { push(GRAPHICS); }});
 -        r.push_back({"Speed & audio", "", "", nullptr, [] { push(SPEED); }});
-+        r.push_back({"Speed & audio", frontend_turbo() ? "Turbo on" : "", "", nullptr, [] { push(SPEED); }});
 +        r.push_back({"Controls", "", "", nullptr, [] { push(CONTROLS); }});
 +        r.push_back({"FPS counter", onoff(s.show_fps), "", [&s](int) { s.show_fps = !s.show_fps; }});
++        r.push_back({"Volume", s.volume ? std::to_string(s.volume) + "%" : "Muted", "", [&s](int d) {  // (p28d)
++                         s.volume = std::clamp(s.volume + d * 10, 0, 100);
++                         audio::set_volume(s.volume / 100.0f);
++                     }});
          if (!profile::stacks().kinds.empty())
              r.push_back({"Stack items", onoff(s.stack_items),
                           "Several of the same item share one pocket, as in New Horizons. Off: stacks go back to "
-@@ -351,6 +410,16 @@ std::vector<Row> rows(Page p) {
+@@ -223,18 +486,14 @@ std::vector<Row> rows(Page p) {
+     case SAVES: {
+         r.push_back({"Current save", save_summary(), "The game saves by itself; this is the data it keeps.", nullptr, nullptr, true});
+         r.push_back({"Back up now", "", "", nullptr, [] { say(save_backup_now() ? "Backed up" : "Nothing to back up"); }});
+-        r.push_back({"Back up at each launch", onoff(s.auto_backup), "Keeps the last 5 automatic copies.",
++        r.push_back({"Back up at each launch", onoff(s.auto_backup), "Keeps the last 3 automatic copies.",
+                      [&s](int) { s.auto_backup = !s.auto_backup; }});
+         if (!profile::unsaved_marks().empty())
+             r.push_back({"Forgive unsaved quits", onoff(s.forgive_unsaved),
+                          "After a crash or closing without saving, the game goes on from what it last wrote without "
+                          "scolding you (Resetti). Applies at the next launch.",
+                          [&s](int) { s.forgive_unsaved = !s.forgive_unsaved; }});
+-#if !TARGET_OS_IOS
+-        r.push_back({TARGET_OS_OSX ? "Show in Finder" : "Show the folder", "", "", nullptr,
+-                     [] { platform::open_folder(kernel::save_root()); }});
+-#endif
+-        cloud_rows(r);
++        // (p30) no "Show the folder" and no cloud saves on the RG DS
+         if (save_exists())
+             r.push_back({"Delete save…", "", "", nullptr, [] {
+                              confirm("Delete the current save and restart the game? A copy is kept in the backups.", [] {
+@@ -286,77 +545,23 @@ std::vector<Row> rows(Page p) {
+     case GRAPHICS: {
+         const int cur = frontend_current_scale();
+         if (!cur) r.push_back({"The software renderer ignores these settings", "", "", nullptr, nullptr, true});
+-        r.push_back({"Internal resolution", s.scale ? std::to_string(s.scale) + "×" : "Auto (" + std::to_string(cur) + "×)",
+-                     "Auto renders at the window's size.", [&s](int d) {
+-                         cycle(s.scale, {0, 1, 2, 3, 4}, d);
+-                         frontend_set_scale_mode(s.scale);
+-                     }});
++        // (p27) internal resolution fixed (settings.cpp)
+         r.push_back({"Anti-aliasing", s.msaa > 1 ? std::to_string(s.msaa) + "× MSAA" : "Off",
+                      s.msaa != msaa_at_launch ? "Applies after a restart." : "", [&s](int d) { cycle(s.msaa, {1, 2, 4, 8}, d); }});
+-        r.push_back({"Texture filtering", s.aniso > 1 ? std::to_string(s.aniso) + "× anisotropic" : "Standard",
+-                     s.aniso != aniso_at_launch ? "Applies after a restart." : "",
+-                     [&s](int d) { cycle(s.aniso, {1, 2, 4, 8, 16}, d); }});
+-        if (gpu::texture_filter_count() > 1)
+-            r.push_back({"Upscale textures", gpu::texture_filter_name(s.tex_filter),
+-                         "Sharpens the game's small textures: Sharp for crisp cartoon edges, Smooth for softer art.",
+-                         [&s](int d) {
+-                             const int n = gpu::texture_filter_count();
+-                             s.tex_filter = (s.tex_filter + d + n) % n;
+-                             gpu::set_texture_filter(s.tex_filter);
+-                         }});
+-#if !TARGET_OS_IOS
+-        r.push_back({"Separate windows", s.split ? "One per screen" : "Off",
+-                     "Put each screen on its own display; F11 makes the window you are in fullscreen.", [&s](int) {
+-                         s.split = !s.split;
+-                         frontend_set_split(s.split);
+-                     }});
+-#endif
+-        r.push_back({"Screen layout", frontend_layout_name(s.layout),
+-                     s.split            ? "Used when the screens share one window."
+-                     : touch::enabled() ? "Touch controls go in the room the screens leave."
+-                                        : "F2 cycles the layouts while playing.",
+-                     [&s](int d) {
+-                         const int n = frontend_layout_count();
+-                         s.layout = (s.layout + d + n) % n;
+-                         frontend_set_layout(s.layout);
+-                     }});
++        // (p27) texture filtering, upscaling, separate windows and the layout fixed (settings.cpp)
+         {
+             static const std::vector<std::string> pip_names = {"Off", "When it changes", "Always"},
+                                                    corners = {"Top right", "Top left", "Bottom right", "Bottom left"},
+                                                    hud_names = {"Off", "When the bottom screen is hidden", "Always"};
+-            r.push_back({"Other screen in a corner", pip_names[s.pip],
+-                         touch::enabled() ? "In the single-screen layouts. The swap button swaps the screens; tap the corner one to touch it."
+-                                          : "In the single-screen layouts. Tab swaps the screens; click the corner to touch it.",
+-                         [&s](int d) { cycle(s.pip, {0, 1, 2}, d); }});
+-            if (s.pip) {
+-                r.push_back({"Position", s.pip_x >= 0 ? "Where you dragged it" : corners[s.pip_corner],
+-                             touch::enabled() ? "Drag the tab next to it to move it; drag its handle or pinch it to resize it."
+-                                              : "Drag the tab next to it to move it; drag its handle or scroll over it to resize it.",
+-                             [&s](int d) {
+-                                 if (s.pip_x >= 0) s.pip_x = s.pip_y = -1;  // back to a corner
+-                                 else cycle(s.pip_corner, {0, 1, 2, 3}, d);
+-                             }});
+-                r.push_back({"Size", std::to_string(s.pip_size) + "%", "Of the window's height.",
+-                             [&s](int d) { s.pip_size = std::clamp(s.pip_size + d * 5, 15, 80); }});
+-            }
+-            r.push_back({"Automatic screen", profile::has_focus_rules() ? onoff(s.auto_focus) : "Not for this game",
+-                         profile::has_focus_rules() ? "In the single-screen layouts, shows the screen the game needs "
+-                                                      "(such as the bottom one on menus that use it)."
+-                                                    : "",
+-                         profile::has_focus_rules() ? std::function<void(int)>([&s](int) { s.auto_focus = !s.auto_focus; })
+-                                                    : nullptr});
++            // (p27) the other screen in a corner fixed (settings.cpp)
++            // (p30) no "Automatic screen": both screens are always shown
+             if (profile::has_hud())
+                 r.push_back({"Extra HUD", hud_names[s.hud],
+                              "What the bottom screen shows during play, over the top screen. E (or a left stick click) "
                               "uses the stored item.",
                               [&s](int d) { cycle(s.hud, {0, 1, 2}, d); }});
          }
-+        r.push_back({"Frame generation", onoff(s.framegen),
-+                     "Makes in-between pictures of the top screen when the game draws fewer than 30 a second: "
-+                     "smoother, with a little delay.",
-+                     [&s](int) { s.framegen = !s.framegen; }});
-+        if (s.framegen) {
-+            const char *lv = s.fg_strict == 35 ? "Strict" : s.fg_strict == 55 ? "Balanced" : s.fg_strict == 80 ? "Loose" : "Custom";
-+            r.push_back({"Frame generation level", lv,
-+                         "Strict keeps only the pictures it is sure of (fewer flaws); Loose keeps more (smoother, more flaws).",
-+                         [&s](int d) { cycle(s.fg_strict, {35, 55, 80}, d); }});
-+        }
- #if !TARGET_OS_IOS
-         r.push_back({"Fullscreen", onoff(s.fullscreen), "", [&s](int) {
-                          s.fullscreen = !s.fullscreen;
-@@ -368,6 +437,11 @@ std::vector<Row> rows(Page p) {
-                      s.speed == 100 ? "The 3DS's own pace (60 screen refreshes a second)."
-                                     : "Everything runs at this pace, music included.",
-                      [&s](int d) { cycle(s.speed, {50, 75, 100, 150, 200, 300}, d); }});
-+        r.push_back({"Turbo", onoff(frontend_turbo()), s.turbo_button ? "L2 turns it on and off while playing." : "",
-+                     [](int) { frontend_set_turbo(!frontend_turbo()); }});
-+        r.push_back({"Turbo speed", percent(s.turbo_speed),
-+                     "How fast the game runs with the turbo on, as far as the device keeps up (the music too).",
-+                     [&s](int d) { cycle(s.turbo_speed, {150, 200, 300, 400}, d); }});
-         r.push_back({"Frame rate counter", onoff(s.show_fps), "", [&s](int) { s.show_fps = !s.show_fps; }});
+-#if !TARGET_OS_IOS
+-        r.push_back({"Fullscreen", onoff(s.fullscreen), "", [&s](int) {
+-                         s.fullscreen = !s.fullscreen;
+-                         frontend_set_fullscreen(s.fullscreen);
+-                     }});
+-#endif
++        // (p27) frame generation and fullscreen fixed (settings.cpp)
+         if (restart_pending()) r.push_back({"Restart now to apply", "", "", nullptr, [] { frontend_restart(); }});
+         break;
+     }
+@@ -364,11 +569,7 @@ std::vector<Row> rows(Page p) {
+         char f[32];
+         snprintf(f, sizeof f, "%.0f fps", fps);
+         r.push_back({"Game frame rate", f, "As the game draws it: most 3DS games run at 30 or 60 fps.", nullptr, nullptr, true});
+-        r.push_back({"Game speed", std::to_string(s.speed) + "%",
+-                     s.speed == 100 ? "The 3DS's own pace (60 screen refreshes a second)."
+-                                    : "Everything runs at this pace, music included.",
+-                     [&s](int d) { cycle(s.speed, {50, 75, 100, 150, 200, 300}, d); }});
+-        r.push_back({"Frame rate counter", onoff(s.show_fps), "", [&s](int) { s.show_fps = !s.show_fps; }});
++        // (p27) speed 100%, turbo 150% only by L2, the counter on the main page
          r.push_back({"Volume", s.volume ? std::to_string(s.volume) + "%" : "Muted", "", [&s](int d) {
                           s.volume = std::clamp(s.volume + d * 10, 0, 100);
-@@ -379,6 +453,58 @@ std::vector<Row> rows(Page p) {
+                          audio::set_volume(s.volume / 100.0f);
+@@ -379,6 +580,65 @@ std::vector<Row> rows(Page p) {
                           [&s](int d) { cycle(s.aim_speed, {25, 50, 75, 100, 125, 150, 200, 300, 400}, d); }});
          break;
      }
 +    case IMAGE: {  // (p26)
-+        r.push_back({"Color preset", kPresetNames[std::clamp(s.color_preset, 0, 3)],
++        r.push_back({"Color preset", kPresetNames[std::clamp(s.color_preset, 0, kCustom)],
 +                     "The picture changes as you go.", [&s](int d) {
-+                         s.color_preset = (std::clamp(s.color_preset, 0, 3) + d + 4) % 4;
-+                         if (s.color_preset < 3) apply_preset(s.color_preset);
++                         s.color_preset = (std::clamp(s.color_preset, 0, kCustom) + d + kCustom + 1) % (kCustom + 1);
++                         if (s.color_preset < kCustom) apply_preset(s.color_preset);
 +                     }});
 +        auto slider = [&](const char *label, int &v, int lo, int hi, int step, const std::string &shown, const char *note) {
 +            int *pv = &v;
 +            r.push_back({label, shown, note, [pv, lo, hi, step](int d) {
 +                             *pv = std::clamp(*pv + d * step, lo, hi);
-+                             g_settings.color_preset = 3;  // (Custom)
++                             g_settings.color_preset = kCustom;
 +                         }});
 +        };
 +        char g[16], b[16];
@@ -2775,10 +3385,9 @@ index 74c7878..15b71a4 100644
 +        break;
 +    }
 +    case CONTROLS: {  // (p26)
-+        r.push_back({"Home button opens the menu", onoff(s.home_menu), "Select + Start opens it too.",
-+                     [&s](int) { s.home_menu = !s.home_menu; }});
++        // (p27) the Home button always opens the menu
 +        r.push_back({"L2 turns the turbo on/off", onoff(s.turbo_button),
-+                     "Off: L2 is the 3DS's ZL. The turbo speed is on the Speed & audio page.",
++                     "The turbo runs the game at 150%. Off: L2 is the 3DS's ZL.",
 +                     [&s](int) {
 +                         s.turbo_button = !s.turbo_button;
 +                         if (!s.turbo_button) frontend_set_turbo(false);
@@ -2789,6 +3398,14 @@ index 74c7878..15b71a4 100644
 +        r.push_back({"Stick sensitivity", s.stick_gain ? gs : "Off",
 +                     "Reaches the edge of the circle pad sooner: walking needs a smaller push. Off: the plain stick.",
 +                     [&s](int d) { cycle(s.stick_gain, {0, 10, 15, 20, 25, 30}, d); }});
++        {
++            static const std::vector<int> sm = {0, 15, 25, 40};
++            static const std::vector<std::string> sm_names = {"Off", "Low", "Medium", "High"};
++            const int i = (int)(std::find(sm.begin(), sm.end(), s.stick_smooth) - sm.begin());
++            r.push_back({"Stick smoothing", i < 4 ? sm_names[i] : std::to_string(s.stick_smooth) + " ms",
++                         "Evens out the stick's small jumps. Higher: smoother, a little slower to turn.",
++                         [&s](int d) { cycle(s.stick_smooth, sm, d); }});
++        }
 +        r.push_back({"Stick dead zone", dz, "How far the stick moves before the game sees it.",
 +                     [&s](int d) { s.stick_deadzone = std::clamp((s.stick_deadzone + 200) / 400 * 400 + d * 400, 0, 8000); }});
 +        break;
@@ -2796,16 +3413,33 @@ index 74c7878..15b71a4 100644
      case CONFIRM:
          r.push_back({confirm_text, "", "", nullptr, nullptr, true});
          r.push_back({"Cancel", "", "", nullptr, [] { pop(); }});
-@@ -401,6 +527,8 @@ const char *title(Page p) {
+@@ -389,26 +649,31 @@ std::vector<Row> rows(Page p) {
+                      }});
+         break;
+     }
++    for (auto &x : r) x.label = T(x.label), x.value = T(x.value), x.note = T(x.note);  // (p31)
+     return r;
+ }
+ 
+-const char *title(Page p) {
++const char *title_en(Page p) {
+     switch (p) {
+     case MAIN: return "Paused";
+     case SAVES: return "Saves";
+     case BACKUP: return "Backup";
+     case CLOCK: return "Clock";
      case GRAPHICS: return "Graphics";
-     case SPEED: return "Speed & audio";
+-    case SPEED: return "Speed & audio";
++    case SPEED: return "Speed";
      case CONFIRM: return "Are you sure?";
 +    case IMAGE: return "Image & colors";
 +    case CONTROLS: return "Controls";
      }
      return "";
  }
-@@ -409,6 +537,7 @@ const char *title(Page p) {
++std::string title(Page p) { return T(title_en(p)); }  // (p31)
+ 
+ // ---- layout (window pixels), shared by draw() and hit-testing; inside the safe area (clear of a phone's
  // camera cutout and home indicator)
  struct Layout {
      float k, x, y, w, row_h, top, bottom;  // the rows go from y to bottom
@@ -2813,7 +3447,7 @@ index 74c7878..15b71a4 100644
  };
  Layout layout() {
      int ow = 0, oh = 0;
-@@ -416,8 +545,16 @@ Layout layout() {
+@@ -416,8 +681,16 @@ Layout layout() {
      const float d = SDL_GetWindowPixelDensity(win);
      SDL_Rect sa;
      if (!SDL_GetWindowSafeArea(win, &sa) || sa.w <= 0) sa = {0, 0, (int)(ow / d), (int)(oh / d)};
@@ -2821,17 +3455,40 @@ index 74c7878..15b71a4 100644
 +    float sx = sa.x * d, sy = sa.y * d, sw = sa.w * d, sh = sa.h * d;
      Layout l;
 +    l.px0 = 0, l.pw = (float)ow;
-+    // (p26c) two screens side by side in one window (the RG DS): the menu on the top screen (the left half), not
-+    // across both panels; the image page on the bottom one (the right half), the top screen showing the colors
++    // (p28b) two screens side by side in one window (the RG DS): the menu always on the bottom screen (the right
++    // half), the top one showing the game (and the colors as they change)
 +    if (open_ && !stack.empty() && sw >= 1.8f * sh) {
 +        sw /= 2;
 +        l.pw = ow / 2.0f;
-+        if (stack.back().page == IMAGE) sx += sw, l.px0 = ow / 2.0f;
++        sx += sw, l.px0 = ow / 2.0f;
 +    }
      l.k = std::clamp(std::min(sw / 640.0f, sh / 560.0f), 0.5f, 4.0f);
      if (touch::enabled()) l.k = std::max(l.k * 1.2f, d);  // (rows at least 44 points high: a fingertip)
      l.w = std::min(sw - 24 * l.k, 560 * l.k);
-@@ -820,6 +957,7 @@ void toggle() {
+@@ -516,7 +789,7 @@ void act(int dir) {  // dir 0: activate, else change
+     else if (!dir && r[sel].activate) r[sel].activate();
+     else if (!dir && r[sel].change) r[sel].change(1);
+     if (!stack.empty()) fix_sel();
+-    settings_save();
++    settings_save_async();  // (p27d)
+ }
+ 
+ void fill(float x, float y, float w, float h, SDL_Color c) {
+@@ -659,7 +932,7 @@ void kb_draw() {
+     int ow, oh;
+     SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
+     const float k = std::clamp(std::min(ow / 640.0f, oh / 560.0f), 0.5f, 4.0f);
+-    const SDL_Color white{255, 255, 255, 255}, grey{170, 174, 182, 255}, accent{255, 205, 64, 255};
++    const SDL_Color white{255, 255, 255, 255}, grey{170, 174, 182, 255}, accent = accent_color();
+     fill(0, 0, ow, oh, {0, 0, 0, 110});
+     const float w = std::min(ow - 24 * k, 520 * k), x = (ow - w) / 2, pad = 18 * k;
+     const float field_h = 44 * k, h = pad * 2 + 24 * k + field_h + 14 * k + 34 * k;
+@@ -816,17 +1089,18 @@ void toggle() {
+         fix_sel();
+         cloud_flush();  // (a pause: the save uploaded now if it changed)
+     }
+-    settings_save();
++    settings_save_async();  // (p27d)
  }
  
  void set_fps(float f) { fps = f; }
@@ -2839,15 +3496,27 @@ index 74c7878..15b71a4 100644
  
  bool keyboard_open() { return kb_open; }
  
-@@ -939,12 +1077,19 @@ void draw() {
-     const SDL_Color white{255, 255, 255, 255}, grey{170, 174, 182, 255}, accent{255, 205, 64, 255};
+ bool handle_event(const SDL_Event &ev) {
+     if (kb_open) return kb_event(ev);
+     const bool key = ev.type == SDL_EVENT_KEY_DOWN, pad = ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+-    if ((key && ev.key.scancode == SDL_SCANCODE_ESCAPE) || (pad && ev.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE)) {
++    if (key && ev.key.scancode == SDL_SCANCODE_ESCAPE) {  // (p30: not the Anbernic button, SDL's guide)
+         if (open_) pop();
+         else toggle();
+         return true;
+@@ -936,15 +1210,22 @@ void draw() {
+     SDL_SetRenderLogicalPresentation(ren, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
+     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+     Layout l = layout();
+-    const SDL_Color white{255, 255, 255, 255}, grey{170, 174, 182, 255}, accent{255, 205, 64, 255};
++    const SDL_Color white{255, 255, 255, 255}, grey{170, 174, 182, 255}, accent = accent_color();
  
      if (s.show_fps) {
 -        char f[32];
 -        snprintf(f, sizeof f, "%.0f fps", fps);
 +        char f[48];
-+        if (fps_real >= 0) snprintf(f, sizeof f, "%.0f real | %.0f tela", fps_real, fps);
-+        else snprintf(f, sizeof f, "%.0f fps", fps);
++        if (fps_real >= 0) snprintf(f, sizeof f, "%.0f FPS | %.0f FPS FG", fps_real, fps);
++        else snprintf(f, sizeof f, "%.0f FPS", fps);
          const Text &t = text(f, 13 * l.k, white, true);
          fill(8 * l.k, 8 * l.k, t.w + 12 * l.k, t.h + 6 * l.k, {0, 0, 0, 150});
          put(t, 14 * l.k, 11 * l.k);
@@ -2861,7 +3530,7 @@ index 74c7878..15b71a4 100644
      if (kb_open) kb_draw();
      // a reminder when the game's own keyboard comes up (profile "keyboard"): the Mac's keyboard types into it
      static Uint64 typing_since;
-@@ -960,7 +1105,7 @@ void draw() {
+@@ -960,7 +1241,7 @@ void draw() {
      if (open_) {
          int ow, oh;
          SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
@@ -2870,7 +3539,7 @@ index 74c7878..15b71a4 100644
          const Page p = stack.back().page;
          auto r = rows(p);
          const Text &tt = text(title(p), 28 * l.k, white, true);
-@@ -968,9 +1113,12 @@ void draw() {
+@@ -968,9 +1249,12 @@ void draw() {
          if (touch::enabled()) {  // (the whole title line is the button)
              const Text &t = text(stack.size() > 1 ? "‹ Back" : "Close", 19 * l.k, accent, true);
              put(t, l.x + l.w - t.w, l.top + (tt.h - t.h) / 2);
@@ -2886,7 +3555,7 @@ index 74c7878..15b71a4 100644
          }
          // the rows, scrolled when the page is longer than the room it has
          Level &lv = stack.back();
-@@ -1029,18 +1177,18 @@ void draw() {
+@@ -1029,18 +1313,18 @@ void draw() {
          SDL_SetRenderClipRect(ren, nullptr);
          if (max_scroll > 0) {  // where the page is scrolled to, at the right edge
              const float bh = std::max(view * view / total, 24 * l.k), by = l.y + (view - bh) * lv.scroll / max_scroll;
@@ -2894,8 +3563,10 @@ index 74c7878..15b71a4 100644
 +            fill(std::min(l.x + l.w + 16 * l.k, l.px0 + l.pw - 6 * l.k), by, 3 * l.k, bh, {255, 255, 255, 70});
          }
          const char *hint = touch::enabled() ? "Drag to scroll   ·   tap ‹ or › to change a value"
-                                             : "↑↓ choose   ←→ change   Return select   Esc back";
-         const Text &ht = text(hint, 13 * l.k, grey);
+-                                            : "↑↓ choose   ←→ change   Return select   Esc back";
+-        const Text &ht = text(hint, 13 * l.k, grey);
++                                            : "↑↓ choose   ←→ change   A select   B back";  // (p31)
++        const Text &ht = text(T(hint), 13 * l.k, grey);
          const float hint_y = touch::enabled() ? l.bottom + (30 * l.k - ht.h) / 2 : l.bottom + 70 * l.k - 34 * l.k;
 -        put(ht, (ow - ht.w) / 2, hint_y);
 +        put(ht, l.px0 + (l.pw - ht.w) / 2, hint_y);
@@ -3035,6 +3706,33 @@ index 0baf8aa..33b5211 100644
  }
  
  // each thread's time on a CPU (ns) from /proc/self/task/<tid>/schedstat, its name from comm
+diff --git a/runtime/services/cfg.cpp b/runtime/services/cfg.cpp
+index feb88f3..df12463 100644
+--- a/runtime/services/cfg.cpp
++++ b/runtime/services/cfg.cpp
+@@ -8,7 +8,13 @@ namespace kernel {
+ static int cfg_language() {
+     // 0 JP, 1 EN, 2 FR, 3 DE, 4 IT, 5 ES, 6 ZH, 7 KO, 8 NL, 9 PT, 10 RU, 11 TW
+     if (const char *l = getenv("RECOMP_LANGUAGE")) return atoi(l);
+-    return 1;
++    switch (g_game.region) {  // (p31) a game of one region speaks that region's language
++    case 0: return 0;   // Japan
++    case 4: return 6;   // China
++    case 5: return 7;   // Korea
++    case 6: return 11;  // Taiwan
++    default: return 1;
++    }
+ }
+ 
+ static u32 cfg_region() {
+@@ -31,6 +37,7 @@ static Country cfg_country() {
+ }
+ 
+ u32 config_region() { return cfg_region(); }
++int config_language() { return cfg_language(); }  // (p31) the menu speaks it too
+ u32 config_country() { return cfg_country().code; }
+ 
+ static void fill_block(u32 id, u32 dst, u32 size) {
 diff --git a/runtime/services/fs.cpp b/runtime/services/fs.cpp
 index 709be73..ba948f2 100644
 --- a/runtime/services/fs.cpp
@@ -3142,10 +3840,10 @@ index da7591d..9b168b3 100644
      gsp.queue.push_back(c);
      gsp.queued++;
 diff --git a/runtime/settings.cpp b/runtime/settings.cpp
-index 947f95d..048b7a3 100644
+index 947f95d..d077963 100644
 --- a/runtime/settings.cpp
 +++ b/runtime/settings.cpp
-@@ -2,8 +2,14 @@
+@@ -2,13 +2,23 @@
  #include "settings.h"
  
  #include <sys/stat.h>
@@ -3160,7 +3858,16 @@ index 947f95d..048b7a3 100644
  #include <cstring>
  #include <ctime>
  #include <filesystem>
-@@ -32,6 +38,11 @@ void settings_load() {
+ #include <fstream>
+ #include <map>
++#include <condition_variable>
++#include <mutex>
++#include <sstream>
++#include <thread>
+ 
+ #include "cloud.h"
+ #include "kernel.h"
+@@ -32,6 +42,11 @@ void settings_load() {
          if (it != kv.end()) v = (std::remove_reference_t<decltype(v)>)strtoll(it->second.c_str(), nullptr, 10);
      };
      Settings &s = g_settings;
@@ -3172,7 +3879,7 @@ index 947f95d..048b7a3 100644
      num("scale", s.scale);
      num("msaa", s.msaa);
      num("aniso", s.aniso);
-@@ -63,6 +74,31 @@ void settings_load() {
+@@ -63,6 +78,49 @@ void settings_load() {
      num("item_stacks", s.stack_items);  // (a new key: on by default, whatever "stack_items" said)
      num("free_camera", s.free_camera);
      num("camera_invert_y", s.camera_invert_y);
@@ -3190,7 +3897,24 @@ index 947f95d..048b7a3 100644
 +    num("framegen_strict", s.fg_strict);
 +    num("stick_gain", s.stick_gain);
 +    num("stick_deadzone", s.stick_deadzone);
-+    s.color_preset = std::clamp(s.color_preset, 0, 3);
++    num("stick_skew", s.stick_skew);
++    // (p27) 3 was Custom before Extra Vivid came in at 3: other values than Extra Vivid's stay Custom (4)
++    if (s.color_preset == 3 && !(s.saturation == 130 && s.contrast == 117 && s.brightness == -4 && s.gamma == 95 &&
++                                 s.temperature == 5))
++        s.color_preset = 4;
++    s.color_preset = std::clamp(s.color_preset, 0, 4);
++    {  // (p30) the presets in a new order (and Cool): "color_filter"; an old "color_preset" is converted
++        static const int old_to_new[5] = {0, 2, 1, 3, 5};
++        s.color_preset = old_to_new[s.color_preset];
++        num("color_filter", s.color_preset);
++        s.color_preset = std::clamp(s.color_preset, 0, 5);
++    }
++    num("stick_smooth", s.stick_smooth);
++    s.stick_smooth = std::clamp(s.stick_smooth, 0, 200);
++    // (p27) fixed on the RG DS, hidden from the menu: the values the player chose on 2026-11-28
++    s.scale = 1, s.aniso = 2, s.tex_filter = 2, s.split = 0, s.layout = 6, s.fullscreen = 0;
++    s.pip = 1, s.pip_corner = 0, s.pip_x = s.pip_y = -1, s.pip_size = 38;
++    s.framegen = 1, s.fg_strict = 55, s.speed = 100, s.turbo_speed = 150, s.home_menu = 1;
 +    s.saturation = std::clamp(s.saturation, 0, 200);
 +    s.contrast = std::clamp(s.contrast, 50, 150);
 +    s.brightness = std::clamp(s.brightness, -30, 30);
@@ -3201,54 +3925,107 @@ index 947f95d..048b7a3 100644
 +    s.fg_strict = std::clamp(s.fg_strict, 5, 500);
 +    s.stick_gain = std::clamp(s.stick_gain, 0, 50);
 +    s.stick_deadzone = std::clamp(s.stick_deadzone, 0, 20000);
++    s.stick_skew = std::clamp(s.stick_skew, -60, 60);
      s.scale = std::clamp(s.scale, 0, 4);
      s.layout = std::max(s.layout, 0);  // (the frontend clamps it to its layouts)
      s.speed = std::clamp(s.speed, 25, 400);
-@@ -79,7 +115,11 @@ void settings_load() {
+@@ -77,9 +135,31 @@ void settings_load() {
+     setenv("GPU_ANISO", std::to_string(s.aniso).c_str(), 0);
+ }
  
- void settings_save() {
-     const Settings &s = g_settings;
--    std::ofstream f(settings_path());
+-void settings_save() {
++// (p27d) the text of settings.ini, and its writing: only when it changed, one writer at a time
++static std::mutex g_write_m;
++static std::string g_written;
++static void write_settings_text(const std::string &text) {
++    std::lock_guard<std::mutex> lk(g_write_m);
++    if (text == g_written) return;
 +    // written whole to a new file, synced, then renamed over the old one: a device switched off with the game open
 +    // left an empty settings.ini (every option back to its heavy default)
 +    const std::string path = settings_path(), tmp = path + ".new";
 +    {
-+    std::ofstream f(tmp);
-     f << "# written by the in-game menu (Esc)\n"
-       << "scale=" << s.scale << "\nmsaa=" << s.msaa << "\naniso=" << s.aniso << "\nlayout=" << s.layout
-       << "\nfullscreen=" << s.fullscreen << "\nsplit=" << s.split << "\nfullscreen2=" << s.fullscreen2
-@@ -90,7 +130,20 @@ void settings_save() {
-       << "\npip=" << s.pip << "\npip_corner=" << s.pip_corner << "\npip_x=" << s.pip_x << "\npip_y=" << s.pip_y
-       << "\npip_size=" << s.pip_size << "\nauto_focus=" << s.auto_focus << "\nhud=" << s.hud
-       << "\ntex_filter=" << s.tex_filter << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
--      << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y << "\n";
-+      << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y
-+      << "\ncolor_preset=" << s.color_preset << "\nsaturation=" << s.saturation << "\ncontrast=" << s.contrast
-+      << "\nbrightness=" << s.brightness << "\ngamma=" << s.gamma << "\ntemperature=" << s.temperature
-+      << "\nsharpness=" << s.sharpness << "\nturbo_speed=" << s.turbo_speed << "\nturbo_button=" << s.turbo_button
-+      << "\nhome_menu=" << s.home_menu << "\nframegen=" << s.framegen << "\nframegen_strict=" << s.fg_strict
-+      << "\nstick_gain=" << s.stick_gain << "\nstick_deadzone=" << s.stick_deadzone << "\n";
-+    f.close();
-+    if (!f) return;
++        std::ofstream f(tmp);
++        f << text;
++        f.close();
++        if (!f) return;
 +    }
 +#ifndef _WIN32
 +    if (int fd = ::open(tmp.c_str(), O_RDONLY); fd >= 0) ::fsync(fd), ::close(fd);
 +#endif
 +    std::error_code ec;
 +    std::filesystem::rename(tmp, path, ec);
++    if (!ec) g_written = text;
++}
++static std::string settings_text() {
+     const Settings &s = g_settings;
+-    std::ofstream f(settings_path());
++    std::ostringstream f;
+     f << "# written by the in-game menu (Esc)\n"
+       << "scale=" << s.scale << "\nmsaa=" << s.msaa << "\naniso=" << s.aniso << "\nlayout=" << s.layout
+       << "\nfullscreen=" << s.fullscreen << "\nsplit=" << s.split << "\nfullscreen2=" << s.fullscreen2
+@@ -90,7 +170,42 @@ void settings_save() {
+       << "\npip=" << s.pip << "\npip_corner=" << s.pip_corner << "\npip_x=" << s.pip_x << "\npip_y=" << s.pip_y
+       << "\npip_size=" << s.pip_size << "\nauto_focus=" << s.auto_focus << "\nhud=" << s.hud
+       << "\ntex_filter=" << s.tex_filter << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
+-      << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y << "\n";
++      << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y
++      << "\ncolor_filter=" << s.color_preset << "\nsaturation=" << s.saturation << "\ncontrast=" << s.contrast
++      << "\nbrightness=" << s.brightness << "\ngamma=" << s.gamma << "\ntemperature=" << s.temperature
++      << "\nsharpness=" << s.sharpness << "\nturbo_speed=" << s.turbo_speed << "\nturbo_button=" << s.turbo_button
++      << "\nhome_menu=" << s.home_menu << "\nframegen=" << s.framegen << "\nframegen_strict=" << s.fg_strict
++      << "\nstick_gain=" << s.stick_gain << "\nstick_deadzone=" << s.stick_deadzone
++      << "\nstick_skew=" << s.stick_skew << "\nstick_smooth=" << s.stick_smooth << "\n";
++    return f.str();
++}
++void settings_save() { write_settings_text(settings_text()); }
++// (p27d) the menu: the text taken now, written by a thread of its own (the newest one asked for wins)
++void settings_save_async() {
++    static std::mutex m;
++    static std::condition_variable cv;
++    static std::string pending;
++    static bool have;
++    static std::thread worker([] {
++        for (;;) {
++            std::string t;
++            {
++                std::unique_lock<std::mutex> lk(m);
++                cv.wait(lk, [] { return have; });
++                t = std::move(pending);
++                have = false;
++            }
++            write_settings_text(t);
++        }
++    });
++    static bool detached = (worker.detach(), true);
++    (void)detached;
++    {
++        std::lock_guard<std::mutex> lk(m);
++        pending = settings_text();
++        have = true;
++    }
++    cv.notify_one();
  }
  
  // ---- saves
+@@ -192,7 +307,7 @@ void save_auto_backup() {
+     if (!g_settings.auto_backup || !save_backup_now(" auto")) return;
+     int kept = 0;
+     for (auto &b : save_backups())
+-        if (b.name.size() > 5 && b.name.compare(b.name.size() - 5, 5, " auto") == 0 && ++kept > 5)
++        if (b.name.size() > 5 && b.name.compare(b.name.size() - 5, 5, " auto") == 0 && ++kept > 3)  // (p30)
+             save_delete_backup(b);
+ }
+ 
 diff --git a/runtime/settings.h b/runtime/settings.h
-index 62331e9..beb8752 100644
+index 62331e9..3341549 100644
 --- a/runtime/settings.h
 +++ b/runtime/settings.h
-@@ -35,6 +35,21 @@ struct Settings {
+@@ -35,12 +35,30 @@ struct Settings {
      bool stack_items = true;   // stacks in the pockets, for games whose profile has them (runtime/stacks.cpp)
      bool free_camera = true;       // the right stick turns the camera, for games whose profile has it (freecam.cpp)
      bool camera_invert_y = false;  // ...pushed up, it looks down
 +    // RG DS port (p26): the image (applied as the pictures go to the screens), turbo, frame generation, stick
-+    int color_preset = 0;     // 0 Original, 1 Vivid, 2 3DS screen, 3 Custom
++    int color_preset = 0;     // (p30) 0 Original, 1 3DS screen, 2 Vivid, 3 Extra Vivid, 4 Cool, 5 Custom
 +    int saturation = 100;     // percent
 +    int contrast = 100;       // percent
 +    int brightness = 0;       // -30..30 (hundredths of full scale)
@@ -3262,6 +4039,37 @@ index 62331e9..beb8752 100644
 +    int fg_strict = 35;       // thousandths (initially RECOMP_FRAMEGEN_STRICT)
 +    int stick_gain = 0;       // tenths, 0: linear per axis (initially RECOMP_STICK_GAIN)
 +    int stick_deadzone = 4000;  // 0-32767 (initially RECOMP_STICK_DEADZONE)
++    int stick_skew = 0;         // (p27e) hundredths of the Y taken out of the X: a stick whose X follows its Y
++    int stick_smooth = 25;      // (p30) ms: the stick's small jumps evened out (0 off)
  };
  
  extern Settings g_settings;
+ 
+ void settings_load();  // also exports the launch-time settings to the GPU backend's environment variables
+ void settings_save();
++void settings_save_async();  // (p27d) the menu: written by a thread of its own
+ 
+ // Save management (the menu's Saves page): the game's save data is <save root>/savedata and extdata/.
+ struct SaveBackup {
+diff --git a/runtime/text_freetype.cpp b/runtime/text_freetype.cpp
+index be0da5c..1eef535 100644
+--- a/runtime/text_freetype.cpp
++++ b/runtime/text_freetype.cpp
+@@ -80,6 +80,17 @@ Fonts *get_fonts() {
+         LOG("text: no FreeType or Fontconfig, overlays have no text\n");
+         return nullptr;
+     }
++    if (const char *e = getenv("RECOMP_EXTRA_FONTS")) {  // (p31) fonts for other scripts (Japanese, Korean)
++        std::string all = e;
++        for (size_t i = 0; i <= all.size();) {
++            size_t j = all.find(':', i);
++            if (j == std::string::npos) j = all.size();
++            const std::string f = all.substr(i, j - i);
++            if (!f.empty() && FcConfigAppFontAddFile(FcConfigGetCurrent(), (const FcChar8 *)f.c_str()))
++                LOG("text: added %s\n", f.c_str());
++            i = j + 1;
++        }
++    }
+     fonts->regular = match("sans-serif:weight=regular");
+     fonts->bold = match("sans-serif:weight=bold");
+     if (!fonts->regular) {
