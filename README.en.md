@@ -139,7 +139,7 @@ Close and reopen the game to use the new version. Each round makes more of the g
 
 ## Port menu
 
-Open it with **Home** (or Select + Start). Move with the D-pad, **A** selects, **←/→** change a value, **B** goes back.
+Open it with **Home** (or Select + Start). The menu shows in the middle of the top screen. Move with the D-pad, **A** selects, **←/→** change a value, **B** goes back.
 The clock and the battery level show at the top. Everything is saved in `settings.ini` and applies the next time the
 game starts.
 

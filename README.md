@@ -138,7 +138,7 @@ Feche e abra o jogo para usar a versão nova. Cada rodada deixa mais partes do j
 
 ## Menu do porte
 
-Abra com **Home** (ou Select + Start). Navegue com o D-pad, **A** escolhe, **←/→** mudam um valor, **B** volta. No topo
+Abra com **Home** (ou Select + Start). O menu aparece no meio da tela de cima. Navegue com o D-pad, **A** escolhe, **←/→** mudam um valor, **B** volta. No topo
 aparecem a hora e a bateria. Tudo fica salvo no `settings.ini` e vale na próxima vez que o jogo abrir.
 
 | Página | Opções |

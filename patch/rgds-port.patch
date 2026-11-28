@@ -335,7 +335,7 @@ index 0000000..7046eae
 +
 +}  // namespace framegen
 diff --git a/runtime/frontend.cpp b/runtime/frontend.cpp
-index 729fe9d..5600c3e 100644
+index 729fe9d..4e3865c 100644
 --- a/runtime/frontend.cpp
 +++ b/runtime/frontend.cpp
 @@ -8,13 +8,21 @@
@@ -933,7 +933,7 @@ index 729fe9d..5600c3e 100644
              if (touch::enabled()) {  // fingers; the mouse events iOS makes from them were only for the menu
                  if (!menu::is_open() && !menu::keyboard_open() && touch::handle_event(ev)) continue;
                  if (((ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) && ev.button.which == SDL_TOUCH_MOUSEID) ||
-@@ -1858,19 +2285,24 @@ void frontend_run() {
+@@ -1858,19 +2285,27 @@ void frontend_run() {
              }
          }
          if (touch::take_menu()) menu::toggle();
@@ -945,7 +945,10 @@ index 729fe9d..5600c3e 100644
          paused = menu::is_open();
 +        {  // (p26) the sound stops with the game, at once
 +            static bool audio_paused;
-+            if (paused != audio_paused) audio::set_paused(audio_paused = paused);
++            if (paused != audio_paused) {
++                audio::set_paused(audio_paused = paused);
++                LOG(paused ? "frontend: game paused (menu)\n" : "frontend: game resumed\n");  // (vigia.sh)
++            }
 +        }
          if (in_background) {  // (iOS) until the app is back on screen
              std::this_thread::sleep_for(milliseconds(50));
@@ -961,7 +964,7 @@ index 729fe9d..5600c3e 100644
                            steady_clock::now() >= vsync_held_until;
              v != vsync) {
              vsync = v;
-@@ -1891,7 +2323,12 @@ void frontend_run() {
+@@ -1891,7 +2326,12 @@ void frontend_run() {
                  std::lock_guard<std::mutex> lk(input_m);
                  input_now = {b, cx, cy, touch, tx, ty, sx, sy};
              }
@@ -975,7 +978,7 @@ index 729fe9d..5600c3e 100644
              profile::update();
              uiview::keep_filling(renderer);
              update_touch_layout();
-@@ -1933,9 +2370,14 @@ void frontend_run() {
+@@ -1933,16 +2373,21 @@ void frontend_run() {
              constexpr u64 kFramesPerSecond = 60;  // (deterministic mode: the shared page's clock once a second)
              if (det ? frame_count % kFramesPerSecond == 0 : now >= next_time) {
                  update_shared_page_time();
@@ -990,6 +993,14 @@ index 729fe9d..5600c3e 100644
                  last_game_frames = game_frames;
                  static u64 last_frames, last_lists, last_ns, last_xfers;
                  static int sec;
+                 // Watchdog: a game that stops submitting GPU work for 5 s is probably stuck; record why.
+                 static u64 wd_lists;
+                 static int wd_quiet;
+-                if (kernel::gx_stats.cmdlists != wd_lists) {
++                if (kernel::gx_stats.cmdlists != wd_lists || paused) {  // (p26b: paused by the menu)
+                     wd_lists = kernel::gx_stats.cmdlists;
+                     wd_quiet = 0;
+                 } else if (++wd_quiet == 5 && frame_count > 600) {
 diff --git a/runtime/gpu/fsgen.cpp b/runtime/gpu/fsgen.cpp
 index 32c1d5d..bed5826 100644
 --- a/runtime/gpu/fsgen.cpp
@@ -2595,7 +2606,7 @@ index c31d0b5..52272e7 100644
          // (rt_preempt_flag stays set: every backward branch comes here and counts as guest time)
          static u32 left = kDetBranchesPerStep;  // (only the running thread executes guest code)
 diff --git a/runtime/menu.cpp b/runtime/menu.cpp
-index 74c7878..9ef7cf4 100644
+index 74c7878..15b71a4 100644
 --- a/runtime/menu.cpp
 +++ b/runtime/menu.cpp
 @@ -7,6 +7,8 @@
@@ -2802,7 +2813,7 @@ index 74c7878..9ef7cf4 100644
  };
  Layout layout() {
      int ow = 0, oh = 0;
-@@ -416,8 +545,14 @@ Layout layout() {
+@@ -416,8 +545,16 @@ Layout layout() {
      const float d = SDL_GetWindowPixelDensity(win);
      SDL_Rect sa;
      if (!SDL_GetWindowSafeArea(win, &sa) || sa.w <= 0) sa = {0, 0, (int)(ow / d), (int)(oh / d)};
@@ -2810,15 +2821,17 @@ index 74c7878..9ef7cf4 100644
 +    float sx = sa.x * d, sy = sa.y * d, sw = sa.w * d, sh = sa.h * d;
      Layout l;
 +    l.px0 = 0, l.pw = (float)ow;
-+    // (p26) the image page with two screens side by side (the RG DS): the menu on the right one, the left in view
-+    if (open_ && !stack.empty() && stack.back().page == IMAGE && sw >= 1.8f * sh) {
-+        sx += sw / 2, sw /= 2;
-+        l.px0 = ow / 2.0f, l.pw = ow / 2.0f;
++    // (p26c) two screens side by side in one window (the RG DS): the menu on the top screen (the left half), not
++    // across both panels; the image page on the bottom one (the right half), the top screen showing the colors
++    if (open_ && !stack.empty() && sw >= 1.8f * sh) {
++        sw /= 2;
++        l.pw = ow / 2.0f;
++        if (stack.back().page == IMAGE) sx += sw, l.px0 = ow / 2.0f;
 +    }
      l.k = std::clamp(std::min(sw / 640.0f, sh / 560.0f), 0.5f, 4.0f);
      if (touch::enabled()) l.k = std::max(l.k * 1.2f, d);  // (rows at least 44 points high: a fingertip)
      l.w = std::min(sw - 24 * l.k, 560 * l.k);
-@@ -820,6 +955,7 @@ void toggle() {
+@@ -820,6 +957,7 @@ void toggle() {
  }
  
  void set_fps(float f) { fps = f; }
@@ -2826,7 +2839,7 @@ index 74c7878..9ef7cf4 100644
  
  bool keyboard_open() { return kb_open; }
  
-@@ -939,12 +1075,19 @@ void draw() {
+@@ -939,12 +1077,19 @@ void draw() {
      const SDL_Color white{255, 255, 255, 255}, grey{170, 174, 182, 255}, accent{255, 205, 64, 255};
  
      if (s.show_fps) {
@@ -2848,7 +2861,7 @@ index 74c7878..9ef7cf4 100644
      if (kb_open) kb_draw();
      // a reminder when the game's own keyboard comes up (profile "keyboard"): the Mac's keyboard types into it
      static Uint64 typing_since;
-@@ -960,7 +1103,7 @@ void draw() {
+@@ -960,7 +1105,7 @@ void draw() {
      if (open_) {
          int ow, oh;
          SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
@@ -2857,7 +2870,7 @@ index 74c7878..9ef7cf4 100644
          const Page p = stack.back().page;
          auto r = rows(p);
          const Text &tt = text(title(p), 28 * l.k, white, true);
-@@ -968,9 +1111,12 @@ void draw() {
+@@ -968,9 +1113,12 @@ void draw() {
          if (touch::enabled()) {  // (the whole title line is the button)
              const Text &t = text(stack.size() > 1 ? "‹ Back" : "Close", 19 * l.k, accent, true);
              put(t, l.x + l.w - t.w, l.top + (tt.h - t.h) / 2);
@@ -2873,7 +2886,14 @@ index 74c7878..9ef7cf4 100644
          }
          // the rows, scrolled when the page is longer than the room it has
          Level &lv = stack.back();
-@@ -1035,12 +1181,12 @@ void draw() {
+@@ -1029,18 +1177,18 @@ void draw() {
+         SDL_SetRenderClipRect(ren, nullptr);
+         if (max_scroll > 0) {  // where the page is scrolled to, at the right edge
+             const float bh = std::max(view * view / total, 24 * l.k), by = l.y + (view - bh) * lv.scroll / max_scroll;
+-            fill(std::min(l.x + l.w + 16 * l.k, ow - 6 * l.k), by, 3 * l.k, bh, {255, 255, 255, 70});
++            fill(std::min(l.x + l.w + 16 * l.k, l.px0 + l.pw - 6 * l.k), by, 3 * l.k, bh, {255, 255, 255, 70});
+         }
+         const char *hint = touch::enabled() ? "Drag to scroll   ·   tap ‹ or › to change a value"
                                              : "↑↓ choose   ←→ change   Return select   Esc back";
          const Text &ht = text(hint, 13 * l.k, grey);
          const float hint_y = touch::enabled() ? l.bottom + (30 * l.k - ht.h) / 2 : l.bottom + 70 * l.k - 34 * l.k;
