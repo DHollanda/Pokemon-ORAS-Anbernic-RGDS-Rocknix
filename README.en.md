@@ -89,8 +89,8 @@ password.
 
 ```sh
 cd /root
-git clone https://github.com/DHollanda/Pokemon-OR-Anbernic-RGDS-Rocknix.git
-cd Pokemon-OR-Anbernic-RGDS-Rocknix
+git clone https://github.com/DHollanda/Pokemon-ORAS-Anbernic-RGDS-Rocknix.git
+cd Pokemon-ORAS-Anbernic-RGDS-Rocknix
 ```
 
 ### 5. Build and install
