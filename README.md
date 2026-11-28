@@ -23,6 +23,7 @@ e rodar bem no RG DS (GPU Mali-G52, duas telas de 640×480, CPU RK3568).
 | **Geração de quadros** | própria do porte: preenche os quadros pulados com movimento interpolado, ritmo regular de 30 imagens/s |
 | **Velocidade do 3DS** | a lógica do jogo roda a 30 FPS mesmo quando nem todo quadro é desenhado |
 | **Vértices nativos (AOT)** | os programas de vértices do jogo são traduzidos para código nativo enquanto você joga (passo 7) |
+| **Menu do porte** | botão Home: cores (saturação, contraste, gama, temperatura, nitidez), turbo no L2, contador de FPS, hora e bateria |
 | **Estabilidade** | proteção de memória, gravação segura das configurações e proteção contra um travamento raro do som |
 
 ## Requisitos
@@ -132,7 +133,21 @@ Feche e abra o jogo para usar a versão nova. Cada rodada deixa mais partes do j
 |---|---|
 | Botões, D-pad, analógico | os mesmos do 3DS (analógico = Circle Pad) |
 | Tela de baixo | tela de toque |
-| **Select + Start** | menu do porte (saves, gráficos, sair do jogo) |
+| **Home** (botão ao lado do botão da Anbernic) ou **Select + Start** | abre/fecha o menu do porte (o jogo fica pausado enquanto ele está aberto) |
+| **L2** | liga/desliga o **turbo** (velocidade escolhida no menu) |
+
+## Menu do porte
+
+Abra com **Home** (ou Select + Start). Navegue com o D-pad, **A** escolhe, **←/→** mudam um valor, **B** volta. No topo
+aparecem a hora e a bateria. Tudo fica salvo no `settings.ini` e vale na próxima vez que o jogo abrir.
+
+| Página | Opções |
+|---|---|
+| Principal | **FPS counter** (contador de FPS: `30 FPS`, ou `20 FPS \| 30 FPS FG` com a geração de quadros: reais \| na tela) |
+| **Image & colors** | predefinições **Original**, **Vivid**, **3DS screen** e **Custom**; saturação, contraste, brilho, gama, temperatura de cor (quente/fria) e nitidez. Enquanto esta página está aberta, o menu fica só na tela de baixo e a de cima mostra a mudança na hora |
+| Graphics | **Frame generation** (liga/desliga) e o nível dela: *Strict* (menos defeitos), *Balanced*, *Loose* (mais suave) |
+| Speed & audio | velocidade do jogo, **Turbo** e **Turbo speed** (150–400%), volume. Com o turbo ligado aparece `TURBO 200%` no canto; a velocidade real depende do quanto o RG DS aguenta na cena |
+| Controls | Home abre o menu (liga/desliga), L2 = turbo (desligado: L2 vira o ZL), sensibilidade e zona morta do analógico |
 
 ## Onde ficam os arquivos
 
@@ -146,7 +161,8 @@ Feche e abra o jogo para usar a versão nova. Cada rodada deixa mais partes do j
 
 ## Ajustes (no atalho)
 
-O atalho `Omega Ruby RGDS Port.sh` traz as opções comentadas. As principais:
+O atalho `Omega Ruby RGDS Port.sh` traz as opções comentadas. A geração de quadros e o analógico também podem ser
+ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale o que foi escolhido no menu. As principais:
 
 | Variável | Efeito |
 |---|---|
@@ -180,6 +196,9 @@ O atalho `Omega Ruby RGDS Port.sh` traz as opções comentadas. As principais:
      - tradução dos programas de vértices para C++ (AOT);
    - **pulo de quadros proporcional**, **VBlank sem perdas** e **geração de quadros** (estimativa de movimento por
      blocos, numa thread própria) para manter a velocidade e a fluidez do 3DS;
+   - **menu do porte**: ajuste de cores na CPU ao enviar a imagem para a tela (curva por canal + matriz de cor 3×3 +
+     nitidez leve, depois da geração de quadros), botão Home lido direto do `/dev/input` (`adc-keys-home`), turbo,
+     hora e bateria (`/sys/class/power_supply`);
    - correções: aviso de "SD corrompido" a cada início, `settings.ini` vazio após desligar com o jogo aberto, proteção
      contra o laço infinito na fila de som.
 

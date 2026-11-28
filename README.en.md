@@ -23,6 +23,7 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
 | **Frame generation** | the port's own: fills skipped frames with motion-interpolated images, at a steady 30 images/s |
 | **3DS speed** | the game logic runs at 30 FPS even when not every frame is drawn |
 | **Native vertex programs (AOT)** | the game's vertex programs are translated to native code as you play (step 7) |
+| **Port menu** | Home button: colors (saturation, contrast, gamma, temperature, sharpness), turbo on L2, FPS counter, clock and battery |
 | **Stability** | memory guard, safe settings writes, and protection against a rare sound-queue freeze |
 
 ## Requirements
@@ -133,7 +134,22 @@ Close and reopen the game to use the new version. Each round makes more of the g
 |---|---|
 | Buttons, D-pad, analog stick | the same as on the 3DS (stick = Circle Pad) |
 | Bottom screen | touch screen |
-| **Select + Start** | port menu (saves, graphics, quit) |
+| **Home** (the button next to the Anbernic button) or **Select + Start** | opens/closes the port menu (the game is paused while it is open) |
+| **L2** | turns the **turbo** on/off (speed chosen in the menu) |
+
+## Port menu
+
+Open it with **Home** (or Select + Start). Move with the D-pad, **A** selects, **←/→** change a value, **B** goes back.
+The clock and the battery level show at the top. Everything is saved in `settings.ini` and applies the next time the
+game starts.
+
+| Page | Options |
+|---|---|
+| Main | **FPS counter** (`30 FPS`, or `20 FPS \| 30 FPS FG` with frame generation: real \| on screen) |
+| **Image & colors** | presets **Original**, **Vivid**, **3DS screen** and **Custom**; saturation, contrast, brightness, gamma, color temperature (warm/cool) and sharpness. While this page is open the menu sits on the bottom screen only, and the top screen shows the change live |
+| Graphics | **Frame generation** (on/off) and its level: *Strict* (fewer flaws), *Balanced*, *Loose* (smoother) |
+| Speed & audio | game speed, **Turbo** and **Turbo speed** (150–400%), volume. With the turbo on, `TURBO 200%` shows in the corner; the actual speed depends on what the RG DS can handle in the scene |
+| Controls | Home opens the menu (on/off), L2 = turbo (off: L2 is ZL), analog stick sensitivity and dead zone |
 
 ## Where files live
 
@@ -147,7 +163,9 @@ Close and reopen the game to use the new version. Each round makes more of the g
 
 ## Settings (in the shortcut)
 
-The `Omega Ruby RGDS Port.sh` shortcut has its options commented. The main ones:
+The `Omega Ruby RGDS Port.sh` shortcut has its options commented. Frame generation and the analog stick can also be
+set in the menu: the variables below only give the starting value, and what is chosen in the menu wins afterwards.
+The main ones:
 
 | Variable | Effect |
 |---|---|
@@ -182,6 +200,9 @@ The `Omega Ruby RGDS Port.sh` shortcut has its options commented. The main ones:
      - vertex programs translated to C++ (AOT);
    - **proportional frame skipping**, **no lost VBlanks** and **frame generation** (block-based motion estimation, on
      its own thread) to keep the 3DS speed and smoothness;
+   - the **port menu**: color adjustment on the CPU as the picture goes to the screen (per-channel curve + 3×3 color
+     matrix + light sharpening, after frame generation), the Home button read straight from `/dev/input`
+     (`adc-keys-home`), turbo, clock and battery (`/sys/class/power_supply`);
    - fixes: the "SD corrupted" warning on every boot, an empty `settings.ini` after powering off with the game open,
      and protection against the infinite loop in the sound queue.
 
