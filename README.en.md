@@ -175,6 +175,8 @@ The main ones:
 |---|---|
 | `GPU_FRAMESKIP=1` / `RECOMP_VBLANK_CATCHUP=1` / `RECOMP_FRAMEGEN=1` | 3DS speed and 30 images/s in heavy scenes. Delete the line to turn them off |
 | `RECOMP_FRAMEGEN_STRICT=0.055` | how uncertain a generated frame may be before it is replaced by a real one (lower = less distortion, less smooth) |
+| `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | limits of the frame generation pace: drops from 30 to 20 images/s when the game goes over 46 ms a frame and comes back under 40 ms (defaults; higher = stays at 30 longer) |
+| `RECOMP_DOOR_WIPE=0` | back to the original circle at doors (the default is a black curtain coming down with a soft edge) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | analog stick sensitivity and dead zone |
 | `MODO_DESEMPENHO=1` | CPU and GPU at maximum clock while playing (restored on exit) |
 

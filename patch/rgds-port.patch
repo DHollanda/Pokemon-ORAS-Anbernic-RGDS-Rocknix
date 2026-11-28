@@ -544,7 +544,7 @@ index 0000000..7046eae
 +
 +}  // namespace framegen
 diff --git a/runtime/frontend.cpp b/runtime/frontend.cpp
-index 729fe9d..510aa35 100644
+index 729fe9d..02cb307 100644
 --- a/runtime/frontend.cpp
 +++ b/runtime/frontend.cpp
 @@ -8,13 +8,21 @@
@@ -643,7 +643,7 @@ index 729fe9d..510aa35 100644
      if (const std::string exe = platform::exe_path(); !exe.empty()) execv(exe.c_str(), g_argv);
      FATAL("cannot restart: %s\n", strerror(errno));
  }
-@@ -605,25 +641,309 @@ static const u32 *bottom_stats(const u32 *img, int w, int h, int &pitch) {
+@@ -605,25 +641,347 @@ static const u32 *bottom_stats(const u32 *img, int w, int h, int &pitch) {
  // A screen's new picture (rows `pitch` pixels apart) into its streaming texture, written where the renderer takes it
  // from: SDL_UpdateTexture goes through a staging texture, which costs the Metal renderer several ms for a
  // high-resolution picture.
@@ -745,6 +745,41 @@ index 729fe9d..510aa35 100644
      SDL_UnlockTexture(t);
  }
 +static void update_screen_tex(SDL_Texture *t, const u32 *px, int w, int h, int pitch) {
++    if (w * 3 == h * 5) {  // (p32) the top screen (5:3): the doors' curtain, straight, instead of the circle
++        static std::vector<u32> clean, cur;  // the last picture before the door (the game stops drawing the scene)
++        const int c = gpu::door_wipe_cover();
++        if (!c) {
++            clean.resize((size_t)w * h);
++            for (int y = 0; y < h; y++) memcpy(&clean[(size_t)y * w], px + (size_t)y * pitch, (size_t)w * 4);
++        } else {
++            cur.resize((size_t)w * h);
++            if (c > 0 && clean.size() == cur.size()) cur = clean;  // closing: over the last picture of the scene
++            else
++                for (int y = 0; y < h; y++) memcpy(&cur[(size_t)y * w], px + (size_t)y * pitch, (size_t)w * 4);
++            // the edge: a black gradient band (an eighth of the screen) ahead of the solid black
++            const int band = std::max(8, h / 8);
++            const int pos = (int)std::lround(std::abs(c) / 1000.0 * (h + band));
++            for (int y = 0; y < h; y++) {
++                // how far into the black: 1 solid, 0 none; closing comes from the top, opening leaves at the bottom
++                const int d = c > 0 ? pos - y : y - (h - pos);
++                float a = std::clamp(d / (float)band, 0.0f, 1.0f);
++                if (a <= 0) continue;
++                a = a * a * (3 - 2 * a);  // (smooth)
++                u32 *row = &cur[(size_t)y * w];
++                if (a >= 1) {
++                    std::fill_n(row, w, 0xff000000u);
++                    continue;
++                }
++                const u32 k = (u32)std::lround((1 - a) * 256);
++                for (int x = 0; x < w; x++) {
++                    const u32 p = row[x];
++                    row[x] = 0xff000000u | (((p >> 16 & 0xff) * k >> 8) << 16) | (((p >> 8 & 0xff) * k >> 8) << 8) |
++                             ((p & 0xff) * k >> 8);
++                }
++            }
++            px = cur.data(), pitch = w;
++        }
++    }
 +    color_update();
 +    if (color_src.size() > 8 && !color_src.count(t)) color_src.clear();  // (textures made again)
 +    ColorSrc &k = color_src[t];
@@ -915,8 +950,11 @@ index 729fe9d..510aa35 100644
 +    // every 2 VBlanks (30 per second) when the game keeps up; else every 3 (20) or 4: an even pace looks smoother
 +    // than 2 and 4 in turn
 +    static unsigned long need = 2;
-+    if (need == 2 && fg_lp > 42) need = 3;
-+    else if (need == 3 && fg_lp < 36) need = 2;
++    // (p33) limits of the 30 <-> 20 pace (ms a game frame): RECOMP_FG_DOWN_MS / RECOMP_FG_UP_MS, 46 / 40 by default
++    static const double fg_down = [] { const char *e = getenv("RECOMP_FG_DOWN_MS"); return e ? atof(e) : 46.0; }();
++    static const double fg_up = [] { const char *e = getenv("RECOMP_FG_UP_MS"); return e ? atof(e) : 40.0; }();
++    if (need == 2 && fg_lp > fg_down) need = 3;
++    else if (need == 3 && fg_lp < fg_up) need = 2;
 +    else if (need == 3 && fg_lp > 60) need = 4;
 +    else if (need == 4 && fg_lp < 54) need = 3;
 +    if (since >= need && !fg_queue.empty()) {
@@ -956,7 +994,7 @@ index 729fe9d..510aa35 100644
      const u64 ver = !fb ? 0 : gpu::use_display_image(fb, f.stride, screen ? 320 : 400, hires.tex ? shown[screen] : 0, [&](const gpu::ScreenImage &si) {
          int pitch = si.pitch;
          const u32 *img = screen == 1 ? bottom_stats(si.px, si.w, si.h, pitch) : si.px;
-@@ -655,13 +975,37 @@ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires,
+@@ -655,13 +1013,37 @@ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires,
              hires.w = si.w;
              hires.h = si.h;
          }
@@ -996,7 +1034,7 @@ index 729fe9d..510aa35 100644
      convert_fb(f, width, buf);
      int pitch = width;
      const u32 *pic = screen == 1 ? bottom_stats(buf, width, 240, pitch) : buf;  // (opaque: no alpha in guest memory)
-@@ -1116,15 +1460,18 @@ static void present() {
+@@ -1116,15 +1498,18 @@ static void present() {
      // faster than the 3DS: draw at most every 12 ms (a display shows no more), except the frames being captured
      static auto last_drawn = steady_clock::now();
      const auto t = steady_clock::now();
@@ -1016,7 +1054,7 @@ index 729fe9d..510aa35 100644
      gpu::present_images_done();
      {
          const double ms = std::chrono::duration<double, std::milli>(steady_clock::now() - t).count();
-@@ -1350,8 +1697,8 @@ static u32 host_input(float &rsx, float &rsy) {
+@@ -1350,8 +1735,8 @@ static u32 host_input(float &rsx, float &rsy) {
          }
      if (!pad) return h;
      const std::pair<SDL_GamepadButton, u32> btns[] = {
@@ -1027,7 +1065,7 @@ index 729fe9d..510aa35 100644
          {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, H_R}, {SDL_GAMEPAD_BUTTON_START, H_START},
          {SDL_GAMEPAD_BUTTON_BACK, H_BACK}, {SDL_GAMEPAD_BUTTON_DPAD_UP, H_DUP},
          {SDL_GAMEPAD_BUTTON_DPAD_DOWN, H_DDOWN}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, H_DLEFT},
-@@ -1473,8 +1820,8 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
+@@ -1473,8 +1858,8 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
          auto btn = [&](SDL_GamepadButton b) { return SDL_GetGamepadButton(pad, b); };
          if (btn(SDL_GAMEPAD_BUTTON_EAST)) buttons |= BTN_A;
          if (btn(SDL_GAMEPAD_BUTTON_SOUTH)) buttons |= BTN_B;
@@ -1038,7 +1076,7 @@ index 729fe9d..510aa35 100644
          if (btn(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) buttons |= BTN_L;
          if (btn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) buttons |= BTN_R;
          if (btn(SDL_GAMEPAD_BUTTON_START)) buttons |= BTN_START;
-@@ -1484,13 +1831,43 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
+@@ -1484,13 +1869,43 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
          if (btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) buttons |= BTN_LEFT;
          if (btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) buttons |= BTN_RIGHT;
          // (while aiming the triggers fire (L) and play R, as the shoulders do: a shooter's hands)
@@ -1084,7 +1122,7 @@ index 729fe9d..510aa35 100644
      }
      for (auto &e : script)
          if (frame_count >= e.frame && frame_count < e.frame + e.dur) {
-@@ -1633,7 +2010,7 @@ static void audio_thread() {
+@@ -1633,7 +2048,7 @@ static void audio_thread() {
      platform::set_thread_interactive();
      auto next = steady_clock::now();
      for (;;) {
@@ -1093,7 +1131,7 @@ index 729fe9d..510aa35 100644
          std::this_thread::sleep_until(next);
          if (paused) {
              next = steady_clock::now();
-@@ -1647,6 +2024,50 @@ void watch_init();
+@@ -1647,6 +2062,50 @@ void watch_init();
  void watch_report();
  void watch_poll();
  
@@ -1144,7 +1182,7 @@ index 729fe9d..510aa35 100644
  void frontend_run() {
      parse_script();
      watch_init();
-@@ -1654,9 +2075,18 @@ void frontend_run() {
+@@ -1654,9 +2113,18 @@ void frontend_run() {
      if (!det) {
          std::thread(audio_thread).detach();
          std::thread(hid_thread).detach();
@@ -1163,7 +1201,7 @@ index 729fe9d..510aa35 100644
      auto next_vblank = steady_clock::now() + frame;
      auto next_time = steady_clock::now();
      u64 max_frames = 0;
-@@ -1667,12 +2097,23 @@ void frontend_run() {
+@@ -1667,12 +2135,23 @@ void frontend_run() {
              det_frame_wait();
          } else {
              if (now < next_vblank) {
@@ -1188,7 +1226,7 @@ index 729fe9d..510aa35 100644
                  (kernel::guest_busy() || kernel::gsp_gx_pending())) {
                  std::this_thread::sleep_for(microseconds(100));
                  continue;
-@@ -1772,6 +2213,18 @@ void frontend_run() {
+@@ -1772,6 +2251,18 @@ void frontend_run() {
                  continue;
              }
              if (menu::handle_event(ev)) continue;
@@ -1207,7 +1245,7 @@ index 729fe9d..510aa35 100644
              if (touch::enabled()) {  // fingers; the mouse events iOS makes from them were only for the menu
                  if (!menu::is_open() && !menu::keyboard_open() && touch::handle_event(ev)) continue;
                  if (((ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) && ev.button.which == SDL_TOUCH_MOUSEID) ||
-@@ -1858,19 +2311,35 @@ void frontend_run() {
+@@ -1858,19 +2349,35 @@ void frontend_run() {
              }
          }
          if (touch::take_menu()) menu::toggle();
@@ -1246,7 +1284,7 @@ index 729fe9d..510aa35 100644
                            steady_clock::now() >= vsync_held_until;
              v != vsync) {
              vsync = v;
-@@ -1891,7 +2360,12 @@ void frontend_run() {
+@@ -1891,7 +2398,12 @@ void frontend_run() {
                  std::lock_guard<std::mutex> lk(input_m);
                  input_now = {b, cx, cy, touch, tx, ty, sx, sy};
              }
@@ -1260,7 +1298,7 @@ index 729fe9d..510aa35 100644
              profile::update();
              uiview::keep_filling(renderer);
              update_touch_layout();
-@@ -1933,16 +2407,21 @@ void frontend_run() {
+@@ -1933,16 +2445,21 @@ void frontend_run() {
              constexpr u64 kFramesPerSecond = 60;  // (deterministic mode: the shared page's clock once a second)
              if (det ? frame_count % kFramesPerSecond == 0 : now >= next_time) {
                  update_shared_page_time();
@@ -2146,17 +2184,24 @@ index ab749c5..4c0d135 100644
      transfer_convert(src, dst, in_dims, out_dims, flags);
      texcache_invalidate(out_paddr, out_w * out_h * obpp);
 diff --git a/runtime/gpu/vertex.cpp b/runtime/gpu/vertex.cpp
-index 06172f8..20d0030 100644
+index 06172f8..440a9a1 100644
 --- a/runtime/gpu/vertex.cpp
 +++ b/runtime/gpu/vertex.cpp
-@@ -1,5 +1,6 @@
+@@ -1,9 +1,13 @@
  // Vertex loading, vertex shader invocation (parallel for batched draws), geometry shader pipeline
  // and primitive assembly.
 +#include <atomic>
++#include <chrono>
++#include <cmath>
  #include <algorithm>
  
  #include "gpu/pica.h"
-@@ -391,9 +392,12 @@ struct DrawJob {
+ 
++extern u64 g_frame;  // (p32a) core.cpp: the VBlank count
+ namespace gpu {
+ 
+ // ---------------------------------------------------------------- vertex loader
+@@ -391,9 +395,12 @@ struct DrawJob {
      bool b[16];
      u8 iu[4][4];
      V4 defaults[16];  // fixed vertex attributes at draw time
@@ -2169,7 +2214,7 @@ index 06172f8..20d0030 100644
      std::vector<SV> outsv;
      std::vector<u32> outcode;
      s32 pa_buf[2];           // slots that remain buffered in the primitive assembler (-1 none)
-@@ -430,6 +434,29 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
+@@ -430,6 +437,29 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
      ShaderUnit &u = unit_for_job(tid, j);
      V4 in[16], buf[16];
      u32 k = begin;
@@ -2199,7 +2244,7 @@ index 06172f8..20d0030 100644
      if (shader_program_simd(j.prog)) {
          ShaderUnit4 &u4 = *junits4[tid];
          if (fresh) shader_unit4_reset(&u4);
-@@ -455,8 +482,8 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
+@@ -455,8 +485,8 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
                  u32 o = 0;
                  for (u32 r = 0; r < 16; r++)
                      if (j.outmask & (1u << r)) buf[o++] = out4[l][r];
@@ -2210,7 +2255,7 @@ index 06172f8..20d0030 100644
              }
          }
      }
-@@ -465,8 +492,8 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
+@@ -465,8 +495,8 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
          for (u32 a = 0; a <= j.in_maxi; a++) u.r[REG_IN + ((j.in_map >> (4 * a)) & 0xf)] = in[a];
          shader_run(j.prog, u, j.b, j.iu, j.entry);
          gather_outputs(u, j.outmask, buf);
@@ -2221,7 +2266,7 @@ index 06172f8..20d0030 100644
      }
  }
  
-@@ -500,12 +527,24 @@ void vtx_finish_jobs() {
+@@ -500,12 +530,24 @@ void vtx_finish_jobs() {
      // vertex shading
      constexpr u32 VCHUNK = 64, TCHUNK = 96;
      shade_tasks.clear();
@@ -2249,7 +2294,7 @@ index 06172f8..20d0030 100644
          for (u32 b = 0; b < nu; b += VCHUNK) shade_tasks.push_back({ji, b, std::min(nu, b + VCHUNK), {}});
      }
      parallel_for((u32)shade_tasks.size(), [&](u32 i, u32 tid) {
-@@ -517,7 +556,7 @@ void vtx_finish_jobs() {
+@@ -517,7 +559,7 @@ void vtx_finish_jobs() {
      auto jobs_done = [&] {
          const DrawJob &last = *jobs[njobs - 1];
          for (u32 k = 0; k < 2; k++)
@@ -2258,7 +2303,7 @@ index 06172f8..20d0030 100644
          njobs = 0;
          pending_indices = 0;
      };
-@@ -526,8 +565,7 @@ void vtx_finish_jobs() {
+@@ -526,8 +568,7 @@ void vtx_finish_jobs() {
          MBatch &mb = raster_mbatch();
          for (u32 ji = 0; ji < njobs; ji++) {
              const DrawJob &j = *jobs[ji];
@@ -2268,6 +2313,119 @@ index 06172f8..20d0030 100644
              for (u32 t : j.tris) mb.idx.push_back((base + t) | MIDX_CPU);
              mb.add_seg(j.ds, first);
          }
+@@ -666,6 +707,66 @@ bool gpu_draw(const Loader &L, const ShaderProgram *prog, u32 entry, u32 outmask
+ }
+ }  // namespace
+ 
++// (p32) the doors' circle (ORAS): not drawn; how much of the screen it hides goes to the frontend's curtain
++namespace {
++std::atomic<int> door_cover{0};        // thousandths: > 0 the top part, < 0 the bottom part
++std::atomic<long long> door_at_ms{-1000000};
++long long door_now_ms() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++}  // namespace
++int door_wipe_cover() {
++    return door_now_ms() - door_at_ms.load() < 400 ? door_cover.load() : 0;  // (a hitch mid-way keeps it)
++}
++static bool door_wipe(const Loader &L, const ShaderProgram *prog, u32 entry, u32 outmask, bool indexed, u32 n) {
++    static const bool on = !getenv("RECOMP_DOOR_WIPE") || atoi(getenv("RECOMP_DOOR_WIPE")) != 0;
++    static int black_left = 0;  // the black around the circle: the draws right after it
++    const TexEntry *t = cur_ds->tex[0].enabled ? cur_ds->tex[0].face[0] : nullptr;
++    if (!on || indexed || n != 24 || !t) {
++        black_left = 0;
++        return false;
++    }
++    if (black_left > 0 && t->w == 8 && t->h == 8) {
++        black_left--;
++        return true;
++    }
++    black_left = 0;
++    if (t->hash != 0x085edfd1f85e81b8ull || t->w != 128 || t->h != 128) return false;
++    // its size: the vertices run here (24 of them, a few times per door)
++    vtx_finish_jobs();
++    ShaderUnit &u = unit_for(0);
++    OutMap m;
++    setup_outmap(m);
++    V4 in[16], buf[16];
++    OutVertex v;
++    float a = 0;
++    for (u32 i = 0; i < n; i++) {
++        load_vertex(L, i + g.regs[R::VERTEX_OFFSET], in);
++        load_inputs(u, R::VS, in);
++        shader_run(prog, u, g.vs, entry);
++        gather_outputs(u, outmask, buf);
++        map_vertex(m, buf, v);
++        const float w = v.pos[3] != 0 ? v.pos[3] : 1;
++        a = std::max(a, std::fabs(v.pos[0] / w));
++    }
++    static float last_a = -1;
++    static bool opening = false;
++    const long long now = door_now_ms();
++    const bool fresh = now - door_at_ms.load() > 1000;  // a new transition (not a hitch in this one)
++    if (fresh) opening = a < 0.9f;
++    else if (std::fabs(a - last_a) > 0.001f) opening = a > last_a;
++    last_a = a;
++    const float c = std::clamp(1.0f - a / 1.73f, 0.0f, 1.0f);
++    door_cover = (int)std::lround(c * 1000) * (opening ? -1 : 1);
++    if (c > 0.999f) door_cover = 1000;  // (closed: all of it)
++    door_at_ms = now;
++    black_left = 2;
++    static const bool log = getenv("RECOMP_DOOR_LOG") != nullptr;
++    if (log) LOG("door: circle %.3f %s cover %d\n", a, opening ? "opening" : "closing", door_cover.load());
++    return true;
++}
++
+ void vtx_draw(bool indexed) {
+     cur_ds = draw_state();
+     if (units.empty()) {
+@@ -688,6 +789,45 @@ void vtx_draw(bool indexed) {
+     const u32 outmask = regs[R::VS + R::SH_OUTMASK] & 0xffff;
+     const ShaderProgram *prog = shader_get_program(g.vs);
+     gs_reconfigure();
++    if (door_wipe(L, prog, entry, outmask, indexed, n)) return;  // (p32)
++    {  // (p32a) GPU_DRAWLOG=a:b: every draw between VBlanks a and b, in the log
++        static long dl_a = -1, dl_b = -1;
++        static bool dl_init = false;
++        if (!dl_init) {
++            dl_init = true;
++            if (const char *e = getenv("GPU_DRAWLOG")) sscanf(e, "%ld:%ld", &dl_a, &dl_b);
++        }
++        if (dl_a >= 0 && (long)::g_frame >= dl_a && (long)::g_frame <= dl_b) {
++            const DrawState &d = *cur_ds;
++            auto tx = [&](int i) { return d.tex[i].enabled && d.tex[i].face[0] ? d.tex[i].face[0]->addr : 0u; };
++            LOG("drawlog n=%u idx=%d rt=%08x %ux%u prog=%p e=%x t0=%08x %ux%u f%u t1=%08x t2=%08x bl=%d st=%d cw=%d at=%d tev=%u\n",
++                n, (int)indexed, d.rt.color_addr, d.rt.w, d.rt.h, (const void *)prog, entry, tx(0),
++                d.tex[0].face[0] ? d.tex[0].face[0]->w : 0, d.tex[0].face[0] ? d.tex[0].face[0]->h : 0,
++                d.tex[0].face[0] ? d.tex[0].face[0]->fmt : 0, tx(1), tx(2), (int)d.blend, (int)d.stencil,
++                (int)d.color_write, (int)d.alpha_test, d.tev_n);
++            if (!indexed && n <= 24) {  // a quad: where it lands (NDC) and its texture's hash
++                vtx_finish_jobs();
++                ShaderUnit &u = unit_for(0);
++                OutMap m;
++                setup_outmap(m);
++                V4 in[16], buf[16];
++                OutVertex v;
++                float x0 = 9, x1 = -9, y0 = 9, y1 = -9;
++                for (u32 i = 0; i < n; i++) {
++                    load_vertex(L, i + regs[R::VERTEX_OFFSET], in);
++                    load_inputs(u, R::VS, in);
++                    shader_run(prog, u, g.vs, entry);
++                    gather_outputs(u, outmask, buf);
++                    map_vertex(m, buf, v);
++                    const float w = v.pos[3] != 0 ? v.pos[3] : 1;
++                    x0 = std::min(x0, v.pos[0] / w), x1 = std::max(x1, v.pos[0] / w);
++                    y0 = std::min(y0, v.pos[1] / w), y1 = std::max(y1, v.pos[1] / w);
++                }
++                LOG("drawlog   quad x %.3f..%.3f y %.3f..%.3f hash %016llx\n", x0, x1, y0, y1,
++                    d.tex[0].face[0] ? (unsigned long long)d.tex[0].face[0]->hash : 0ull);
++            }
++        }
++    }
+ 
+     // vertex ids
+     idx_list.resize(n);
 diff --git a/runtime/gpu/vk_shaders.h b/runtime/gpu/vk_shaders.h
 index b2e9eea..184a2b6 100644
 --- a/runtime/gpu/vk_shaders.h
@@ -2819,10 +2977,10 @@ index f02f23e..14adaf6 100644
      if (r->h < h) r = grow(*r, h);
      return r != nullptr;
 diff --git a/runtime/gpu_iface.h b/runtime/gpu_iface.h
-index 168d211..0e374c3 100644
+index 168d211..17be6a0 100644
 --- a/runtime/gpu_iface.h
 +++ b/runtime/gpu_iface.h
-@@ -11,6 +11,10 @@ void init();
+@@ -11,6 +11,11 @@ void init();
  void process_command_list(u32 paddr, u32 size_bytes);
  void memory_fill(u32 start_paddr, u32 end_paddr, u32 value, u32 control);
  void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags);
@@ -2830,6 +2988,7 @@ index 168d211..0e374c3 100644
 +bool display_skipped(u32 fb_paddr);
 +unsigned long frames_done();  // (GPU_FRAMESKIP) frames of the top screen the game finished, drawn or skipped
 +void frameskip_set_speed(int pct);  // (p28c) the turbo
++int door_wipe_cover();  // (p32) the doors' curtain: thousandths of the top screen, > 0 from the top, < 0 the bottom
  void invalidate_memory(u32 paddr, u32 size);
  void vblank();  // (any thread) a new frame: see gpu/gpu.h
  bool save_state(const char *path);

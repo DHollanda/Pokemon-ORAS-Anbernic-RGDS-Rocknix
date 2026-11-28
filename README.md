@@ -173,6 +173,8 @@ ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale 
 |---|---|
 | `GPU_FRAMESKIP=1` / `RECOMP_VBLANK_CATCHUP=1` / `RECOMP_FRAMEGEN=1` | velocidade do 3DS e 30 imagens/s nas cenas pesadas. Apague a linha para desligar |
 | `RECOMP_FRAMEGEN_STRICT=0.055` | quão incerto um quadro gerado pode ser antes de ser trocado pelo real (menor = menos distorção, menos suave) |
+| `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | limites do ritmo da geração de quadros: cai de 30 para 20 imagens/s quando o jogo passa de 46 ms por quadro e volta abaixo de 40 ms (valores padrão; maiores = fica mais tempo em 30) |
+| `RECOMP_DOOR_WIPE=0` | volta ao círculo original nas portas (o padrão é uma cortina preta que desce com borda suave) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | sensibilidade e zona morta do analógico |
 | `MODO_DESEMPENHO=1` | CPU e GPU na frequência máxima durante o jogo (restaurada ao sair) |
 
