@@ -2184,7 +2184,7 @@ index ab749c5..4c0d135 100644
      transfer_convert(src, dst, in_dims, out_dims, flags);
      texcache_invalidate(out_paddr, out_w * out_h * obpp);
 diff --git a/runtime/gpu/vertex.cpp b/runtime/gpu/vertex.cpp
-index 06172f8..440a9a1 100644
+index 06172f8..dd3a308 100644
 --- a/runtime/gpu/vertex.cpp
 +++ b/runtime/gpu/vertex.cpp
 @@ -1,9 +1,13 @@
@@ -2380,11 +2380,38 @@ index 06172f8..440a9a1 100644
  void vtx_draw(bool indexed) {
      cur_ds = draw_state();
      if (units.empty()) {
-@@ -688,6 +789,45 @@ void vtx_draw(bool indexed) {
+@@ -688,6 +789,72 @@ void vtx_draw(bool indexed) {
      const u32 outmask = regs[R::VS + R::SH_OUTMASK] & 0xffff;
      const ShaderProgram *prog = shader_get_program(g.vs);
      gs_reconfigure();
 +    if (door_wipe(L, prog, entry, outmask, indexed, n)) return;  // (p32)
++    {  // (p34) RECOMP_FX_PCT: only this percentage of the additive (effects) draws on the top screen
++        static const int fx_pct = [] {
++            const char *e = getenv("RECOMP_FX_PCT");
++            return e ? std::clamp(atoi(e), 0, 100) : 100;
++        }();
++        const DrawState &d = *cur_ds;
++        if (fx_pct < 100 && d.blend && d.df_rgb == 1 && d.rt.w != 320 && d.rt.h != 320) {
++            // (p34b) the same effect kind (texture, program) always kept or always left out: no flicker
++            const u64 tex0 = d.tex[0].enabled && d.tex[0].face[0] ? d.tex[0].face[0]->addr : 0;
++            u64 key = tex0 * 0x9E3779B97F4A7C15ull ^ (u64)(uintptr_t)prog * 0xC2B2AE3D27D4EB4Full ^ entry;
++            key ^= key >> 29;
++            key *= 0xBF58476D1CE4E5B9ull;
++            key ^= key >> 32;
++            static u64 fx_log_at = 0;
++            static unsigned long fx_seen = 0, fx_skip = 0;
++            fx_seen++;
++            if (::g_frame >= fx_log_at + 600) {
++                if (fx_log_at) LOG("fx: %lu additive draws, %lu skipped (RECOMP_FX_PCT=%d)\n", fx_seen, fx_skip, fx_pct);
++                fx_log_at = ::g_frame;
++                fx_seen = fx_skip = 0;
++            }
++            if ((int)(key % 100) >= fx_pct) {
++                fx_skip++;
++                return;
++            }
++        }
++    }
 +    {  // (p32a) GPU_DRAWLOG=a:b: every draw between VBlanks a and b, in the log
 +        static long dl_a = -1, dl_b = -1;
 +        static bool dl_init = false;
@@ -2395,10 +2422,10 @@ index 06172f8..440a9a1 100644
 +        if (dl_a >= 0 && (long)::g_frame >= dl_a && (long)::g_frame <= dl_b) {
 +            const DrawState &d = *cur_ds;
 +            auto tx = [&](int i) { return d.tex[i].enabled && d.tex[i].face[0] ? d.tex[i].face[0]->addr : 0u; };
-+            LOG("drawlog n=%u idx=%d rt=%08x %ux%u prog=%p e=%x t0=%08x %ux%u f%u t1=%08x t2=%08x bl=%d st=%d cw=%d at=%d tev=%u\n",
++            LOG("drawlog n=%u idx=%d rt=%08x %ux%u prog=%p e=%x t0=%08x %ux%u f%u t1=%08x t2=%08x bl=%d sf=%u df=%u st=%d cw=%d at=%d tev=%u\n",
 +                n, (int)indexed, d.rt.color_addr, d.rt.w, d.rt.h, (const void *)prog, entry, tx(0),
 +                d.tex[0].face[0] ? d.tex[0].face[0]->w : 0, d.tex[0].face[0] ? d.tex[0].face[0]->h : 0,
-+                d.tex[0].face[0] ? d.tex[0].face[0]->fmt : 0, tx(1), tx(2), (int)d.blend, (int)d.stencil,
++                d.tex[0].face[0] ? d.tex[0].face[0]->fmt : 0, tx(1), tx(2), (int)d.blend, (unsigned)d.sf_rgb, (unsigned)d.df_rgb, (int)d.stencil,
 +                (int)d.color_write, (int)d.alpha_test, d.tev_n);
 +            if (!indexed && n <= 24) {  // a quad: where it lands (NDC) and its texture's hash
 +                vtx_finish_jobs();
@@ -2591,7 +2618,7 @@ index 0000000..91dff8d
 +extern const u32 vs_aot_count;
 +}  // namespace gpu
 diff --git a/runtime/gpu/vulkan.cpp b/runtime/gpu/vulkan.cpp
-index f02f23e..14adaf6 100644
+index f02f23e..faa3d6e 100644
 --- a/runtime/gpu/vulkan.cpp
 +++ b/runtime/gpu/vulkan.cpp
 @@ -70,6 +70,8 @@ VkPhysicalDeviceProperties props;
@@ -2737,7 +2764,15 @@ index f02f23e..14adaf6 100644
      r.hash = copy_hash(p, stage_dbytes->p, rt_bytes(r));
      r.checked = g_frame.load(std::memory_order_relaxed);
      r.synced = true;
-@@ -1310,7 +1364,7 @@ struct {
+@@ -1294,6 +1348,7 @@ struct Pipe {
+     VkPipeline ps = VK_NULL_HANDLE;
+     int state = 0;       // 0 queued, 1 compiling, 2 done (ps is null if it failed)
+     bool known = false;  // from a pipeline list: wait for it rather than skipping its draws
++    bool waited = false;  // (p35) GPU_SHADER_WAIT_MS: the one bounded wait for a new pipeline was spent
+ };
+ // (never destroyed: the workers wait on them until the process ends, and glibc's condition variables cannot be
+ // destroyed while waited on)
+@@ -1310,7 +1365,7 @@ struct {
  
  VkPipeline build_pipeline(const DrawState &ds) {
      const double t0 = now_ms();
@@ -2746,7 +2781,7 @@ index f02f23e..14adaf6 100644
      const std::string src = gen_fs(ds, fo);
      if (dump_shaders) LOG("gpu vulkan: new fragment shader:\n%s\n", src.c_str());
      VkShaderModule fs = make_module(compile_glsl(src, shaderc_fragment_shader, "fragment shader"));
-@@ -1369,7 +1423,7 @@ void record_key(const std::string &key) {  // (pipe_mtx held)
+@@ -1369,7 +1424,7 @@ void record_key(const std::string &key) {  // (pipe_mtx held)
      pipe_list.record(key);
  }
  void verify_key(const std::string &key, const DrawState &ds) {
@@ -2755,7 +2790,55 @@ index f02f23e..14adaf6 100644
      const DrawState d = decode_key(key);
      if (fs_key(d) != key) LOG("gpu vulkan: KEY MISMATCH: fs_key(decode_key(k)) != k\n");
      else if (gen_fs(d, fo) != gen_fs(ds, fo)) LOG("gpu vulkan: KEY MISMATCH: decoded state generates another shader\n");
-@@ -1608,6 +1662,7 @@ void finalize(PendingXfer &op) {
+@@ -1503,6 +1558,14 @@ void pipelines_init() {
+         now_ms() - t0);
+ }
+ 
++// (p35) GPU_SHADER_WAIT_MS: how long a draw waits for a new pipeline built in the background (0: the old way)
++int shader_wait_ms() {
++    static const int ms = [] {
++        const char *e = getenv("GPU_SHADER_WAIT_MS");
++        return e ? std::max(0, atoi(e)) : 0;
++    }();
++    return ms;
++}
+ Pipe *get_pipeline(const DrawState &ds) {
+     const std::string key = fs_key(ds);
+     std::unique_lock<std::mutex> lk(pipe_mtx);
+@@ -1513,7 +1576,22 @@ Pipe *get_pipeline(const DrawState &ds) {
+         Pipe &p = *(pipe_cache[key] = std::make_unique<Pipe>());
+         pstats.fresh++;
+         LOG("gpu vulkan: new pipeline %016llx (%u this session)%s\n", (unsigned long long)fnv64(key), pstats.fresh,
+-            sync_shaders ? "" : ", compiling in the background");
++            sync_shaders && !shader_wait_ms() ? "" : ", compiling in the background");
++        if (sync_shaders && shader_wait_ms() > 0) {  // (p35) in the background, waited for N ms at most, once
++            pipe_queue.push_front(key);
++            start_workers();
++            pipe_cv.notify_all();
++            p.waited = true;
++            const double t0 = now_ms();
++            pipe_cv.wait_for(lk, std::chrono::milliseconds(shader_wait_ms()), [&] { return p.state == 2; });
++            pstats.waited++;
++            pstats.wait_ms += now_ms() - t0;
++            if (p.state == 2) return &p;
++            LOG("gpu vulkan: pipeline %016llx not ready after %d ms: its draws skipped until it is\n",
++                (unsigned long long)fnv64(key), shader_wait_ms());
++            pstats.skipped++;
++            return nullptr;
++        }
+         if (!sync_shaders) {
+             pipe_queue.push_front(key);
+             start_workers();
+@@ -1532,7 +1610,7 @@ Pipe *get_pipeline(const DrawState &ds) {
+     }
+     Pipe &p = *it->second;
+     if (p.state == 2) return &p;
+-    if (!p.known && !sync_shaders) {
++    if (!p.known && (!sync_shaders || p.waited)) {  // (p35: or its one bounded wait was spent)
+         pstats.skipped++;
+         return nullptr;
+     }
+@@ -1608,6 +1686,7 @@ void finalize(PendingXfer &op) {
      const u32 nb = rt_bytes(r);
      if (op.rt_writeback && guest_kept(r, "vulkan")) {
          op.gbytes->invalidate();
@@ -2763,7 +2846,7 @@ index f02f23e..14adaf6 100644
          r.hash = copy_hash(pptr(r.addr), op.gbytes->p, nb);
          r.checked = g_frame.load(std::memory_order_relaxed);
          for (GRT *g : op.restored)  // (made from these bytes before they were in guest memory)
-@@ -1618,6 +1673,7 @@ void finalize(PendingXfer &op) {
+@@ -1618,6 +1697,7 @@ void finalize(PendingXfer &op) {
          return;
      }
      op.obytes->invalidate();
@@ -2771,7 +2854,7 @@ index f02f23e..14adaf6 100644
      const u64 out_hash = copy_hash(pptr(op.out_paddr), op.obytes->p, op.out_size);
      texcache_invalidate(op.out_paddr, op.out_size);
      rts_overwritten(rts, op.out_paddr, op.out_size);
-@@ -1832,8 +1888,41 @@ struct Snap {
+@@ -1832,8 +1912,41 @@ struct Snap {
      u64 id = 0, version = 0;
  };
  std::unordered_map<u64, Snap> snaps;
@@ -2813,7 +2896,7 @@ index f02f23e..14adaf6 100644
      if (!r || r->h < h) return nullptr;
      Snap &sn = snaps[(u64)addr << 32 ^ (u64)w << 20 ^ (u64)h << 4 ^ fmt];
      if (!sn.tex || sn.tex->w != w * S || sn.tex->h != h * S) {
-@@ -1975,11 +2064,10 @@ bool init_device() {
+@@ -1975,11 +2088,10 @@ bool init_device() {
      std::vector<VkExtensionProperties> dep(ne);
      vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, dep.data());
      std::vector<const char *> dexts;
@@ -2829,7 +2912,7 @@ index f02f23e..14adaf6 100644
      // GPU_VK_DISABLE=stencil_export,logic_op,local_read: the paths for devices without them, tried on one with them
      const char *dis = getenv("GPU_VK_DISABLE");
      auto disabled = [&](const char *f) { return dis && strstr(dis, f); };
-@@ -1996,8 +2084,9 @@ bool init_device() {
+@@ -1996,8 +2108,9 @@ bool init_device() {
      const bool lr_ext = has_ext(dep, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
      if (lr_ext) f13.pNext = &lrf;
      vkGetPhysicalDeviceFeatures2(phys, &f2);
@@ -2841,7 +2924,7 @@ index f02f23e..14adaf6 100644
          LOG("gpu vulkan: %s lacks features this backend needs, using the software renderer\n", props.deviceName);
          return false;
      }
-@@ -2017,8 +2106,8 @@ bool init_device() {
+@@ -2017,8 +2130,8 @@ bool init_device() {
      e12.storageBuffer8BitAccess = VK_TRUE;
      e12.uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess;
      e12.hostQueryReset = f12.hostQueryReset;
@@ -2852,7 +2935,7 @@ index f02f23e..14adaf6 100644
      e2.features.logicOp = has_logic_op;
      e2.features.samplerAnisotropy = f2.features.samplerAnisotropy;
      e2.features.shaderStorageImageMultisample = f2.features.shaderStorageImageMultisample;
-@@ -2048,7 +2137,11 @@ bool init_device() {
+@@ -2048,7 +2161,11 @@ bool init_device() {
      }
      vkGetDeviceQueue(dev, qfam, present_ok ? 1 : 0, &queue);
      if (present_ok) vkGetDeviceQueue(dev, qfam, 0, &sdl_queue);
@@ -2865,7 +2948,7 @@ index f02f23e..14adaf6 100644
      // depth / stencil format
      VkFormatProperties fp;
      vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
-@@ -2084,7 +2177,7 @@ bool init_device() {
+@@ -2084,7 +2201,7 @@ bool init_device() {
              b[i] = {i, i < 4 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
                      VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2874,7 +2957,7 @@ index f02f23e..14adaf6 100644
          ci.bindingCount = 6;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &k_dsl));
-@@ -2102,7 +2195,7 @@ bool init_device() {
+@@ -2102,7 +2219,7 @@ bool init_device() {
              {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
              {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2883,7 +2966,7 @@ index f02f23e..14adaf6 100644
          ci.bindingCount = 3;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &tf_dsl));
-@@ -2118,7 +2211,7 @@ bool init_device() {
+@@ -2118,7 +2235,7 @@ bool init_device() {
          VkDescriptorSetLayoutBinding b[5];
          for (u32 i = 0; i < 5; i++) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2892,7 +2975,7 @@ index f02f23e..14adaf6 100644
          ci.bindingCount = 5;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &v_dsl));
-@@ -2141,7 +2234,7 @@ bool init_device() {
+@@ -2141,7 +2258,7 @@ bool init_device() {
              b[i] = {i, t, 1, (VkShaderStageFlags)(i >= 15 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT), nullptr};
          }
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2901,7 +2984,7 @@ index f02f23e..14adaf6 100644
          ci.bindingCount = 18;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &g_dsl));
-@@ -2184,11 +2277,19 @@ bool vk_init() {
+@@ -2184,11 +2301,19 @@ bool vk_init() {
      if (be && (!strcmp(be, "sw") || !strcmp(be, "metal"))) return false;
      if (!init_device()) return false;
      // shaders
@@ -2924,7 +3007,7 @@ index f02f23e..14adaf6 100644
      for (int i = 0; i < K_COUNT; i++)
          if (!(kpipe[i] = make_kernel((std::string(kVkKernelHead) + ksrc[i]).c_str(), kname[i]))) {
              LOG("gpu vulkan: kernel %s failed, using the software renderer\n", kname[i]);
-@@ -2401,6 +2502,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2401,6 +2526,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
              if (!t.surf || surf_decoded.count(surf_key(t))) continue;
              GRT *r = find_color(rts, t.surf_addr, t.w, t.surf_fmt);
              if (r && r->h >= t.h) continue;
@@ -2932,7 +3015,7 @@ index f02f23e..14adaf6 100644
              vk_guest_read(t.surf_addr, t.w * t.h * pixel_bytes(cbuf_to_pixfmt(t.surf_fmt)));
              surf_decoded[surf_key(t)] = texcache_get(t.surf_addr, t.w, t.h, t.surf_fmt, 1);
          }
-@@ -2488,7 +2590,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2488,7 +2614,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
                  w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                  w[i].pBufferInfo = &bi[i];
              }
@@ -2941,7 +3024,7 @@ index f02f23e..14adaf6 100644
              const u32 nt[4] = {g.nverts, 0, 0, 0};
              vkCmdPushConstants(vcb, v_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, nt);
              vkCmdDispatch(vcb, (g.nverts + 63) / 64, 1, 1);
-@@ -2699,7 +2801,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2699,7 +2825,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
                  w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                  w[i].pImageInfo = &ii[i];
              }
@@ -2950,7 +3033,7 @@ index f02f23e..14adaf6 100644
          };
          if (restore_c) {
              vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_rcolor);
-@@ -2730,7 +2832,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2730,7 +2856,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
                  w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                  w[i].pImageInfo = &ii[i];
              }
@@ -2959,7 +3042,7 @@ index f02f23e..14adaf6 100644
              vkCmdDraw(cb, 3, 1, 0, 0);  // (without stencil export: depth, stencil 0)
              if (!p_rdepth && dep->fmt == 3) {  // the stencil, bit by bit
                  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_rstencil_bit);
-@@ -2822,7 +2924,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2822,7 +2948,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
          else put_buf(15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, dummy_buf->b, 0, VK_WHOLE_SIZE);
          put_buf(16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, cbuf.buf->b, cbuf.off, cbytes);
          put_buf(17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ibuf.buf->b, ibuf.off, ibytes);
@@ -2968,7 +3051,7 @@ index f02f23e..14adaf6 100644
          if (pr.fetch) {  // the destination as earlier draws left it (draws overlapping themselves: not exact)
              VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
              mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-@@ -3094,6 +3196,7 @@ bool vk_gpu_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32
+@@ -3094,6 +3220,7 @@ bool vk_gpu_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32
  bool vk_surface_for(u32 addr, u32 w, u32 h, u32 fmt) {
      if (!active || fmt > 4) return false;
      GRT *r = find_color(rts, addr, w, fmt);
@@ -3053,7 +3136,7 @@ index c31d0b5..52272e7 100644
          // (rt_preempt_flag stays set: every backward branch comes here and counts as guest time)
          static u32 left = kDetBranchesPerStep;  // (only the running thread executes guest code)
 diff --git a/runtime/menu.cpp b/runtime/menu.cpp
-index 74c7878..665ec3e 100644
+index 74c7878..18f33c5 100644
 --- a/runtime/menu.cpp
 +++ b/runtime/menu.cpp
 @@ -5,8 +5,12 @@
@@ -3288,9 +3371,9 @@ index 74c7878..665ec3e 100644
 +    return s;
 +}
 +
-+// (p30) the menu's accent: blue in Alpha Sapphire, red-rosé (#ff003b) in Omega Ruby
++// (p30) the menu's accent: blue (#206DD6) in Alpha Sapphire, red-rosé (#ff003b) in Omega Ruby
 +SDL_Color accent_color() {
-+    if (g_game.program_id == 0x000400000011C500ull) return {30, 110, 255, 255};
++    if (g_game.program_id == 0x000400000011C500ull) return {32, 109, 214, 255};  // (p36) #206DD6
 +    return {255, 0, 59, 255};
 +}
 +
@@ -3318,8 +3401,8 @@ index 74c7878..665ec3e 100644
 +    int sat, con, bri, gam, temp;
 +};
 +// (p30) in the player's order; 5 is Custom
-+const ColorPreset kPresets[5] = {{100, 100, 0, 100, 0}, {80, 92, 3, 100, -2}, {135, 112, 0, 100, 0},
-+                                 {130, 117, -4, 95, 5}, {115, 106, 0, 100, -6}};
++const ColorPreset kPresets[5] = {{100, 100, 0, 100, 0}, {80, 92, 3, 100, -2}, {135, 112, 2, 100, 0},
++                                 {130, 117, 2, 95, 5}, {115, 106, 0, 100, -6}};  // (p35: Vivid/Extra Vivid +2)
 +const char *const kPresetNames[6] = {"Original", "3DS screen", "Vivid", "Extra Vivid", "Cool", "Custom"};
 +constexpr int kCustom = 5;
 +void apply_preset(int i) {
@@ -3999,7 +4082,7 @@ index da7591d..9b168b3 100644
      gsp.queue.push_back(c);
      gsp.queued++;
 diff --git a/runtime/settings.cpp b/runtime/settings.cpp
-index 947f95d..d077963 100644
+index 947f95d..30ed44b 100644
 --- a/runtime/settings.cpp
 +++ b/runtime/settings.cpp
 @@ -2,13 +2,23 @@
@@ -4038,7 +4121,7 @@ index 947f95d..d077963 100644
      num("scale", s.scale);
      num("msaa", s.msaa);
      num("aniso", s.aniso);
-@@ -63,6 +78,49 @@ void settings_load() {
+@@ -63,6 +78,51 @@ void settings_load() {
      num("item_stacks", s.stack_items);  // (a new key: on by default, whatever "stack_items" said)
      num("free_camera", s.free_camera);
      num("camera_invert_y", s.camera_invert_y);
@@ -4068,6 +4151,8 @@ index 947f95d..d077963 100644
 +        num("color_filter", s.color_preset);
 +        s.color_preset = std::clamp(s.color_preset, 0, 5);
 +    }
++    // (p35) Vivid (2) and Extra Vivid (3): brightness +2 (their values are stored in the file: brought up to date)
++    if (s.color_preset == 2 || s.color_preset == 3) s.brightness = 2;
 +    num("stick_smooth", s.stick_smooth);
 +    s.stick_smooth = std::clamp(s.stick_smooth, 0, 200);
 +    // (p27) fixed on the RG DS, hidden from the menu: the values the player chose on 2026-11-28
@@ -4088,7 +4173,7 @@ index 947f95d..d077963 100644
      s.scale = std::clamp(s.scale, 0, 4);
      s.layout = std::max(s.layout, 0);  // (the frontend clamps it to its layouts)
      s.speed = std::clamp(s.speed, 25, 400);
-@@ -77,9 +135,31 @@ void settings_load() {
+@@ -77,9 +137,31 @@ void settings_load() {
      setenv("GPU_ANISO", std::to_string(s.aniso).c_str(), 0);
  }
  
@@ -4122,7 +4207,7 @@ index 947f95d..d077963 100644
      f << "# written by the in-game menu (Esc)\n"
        << "scale=" << s.scale << "\nmsaa=" << s.msaa << "\naniso=" << s.aniso << "\nlayout=" << s.layout
        << "\nfullscreen=" << s.fullscreen << "\nsplit=" << s.split << "\nfullscreen2=" << s.fullscreen2
-@@ -90,7 +170,42 @@ void settings_save() {
+@@ -90,7 +172,42 @@ void settings_save() {
        << "\npip=" << s.pip << "\npip_corner=" << s.pip_corner << "\npip_x=" << s.pip_x << "\npip_y=" << s.pip_y
        << "\npip_size=" << s.pip_size << "\nauto_focus=" << s.auto_focus << "\nhud=" << s.hud
        << "\ntex_filter=" << s.tex_filter << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
@@ -4166,7 +4251,7 @@ index 947f95d..d077963 100644
  }
  
  // ---- saves
-@@ -192,7 +307,7 @@ void save_auto_backup() {
+@@ -192,7 +309,7 @@ void save_auto_backup() {
      if (!g_settings.auto_backup || !save_backup_now(" auto")) return;
      int kept = 0;
      for (auto &b : save_backups())

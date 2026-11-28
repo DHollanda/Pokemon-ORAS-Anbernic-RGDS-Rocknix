@@ -38,6 +38,9 @@ swaymsg 'output DSI-1 power on' > /dev/null 2>&1
 # Gráficos: vértices na CPU (compilar os programas de vértices no driver da Mali estoura a memória), resolução 1x,
 # shaders compilados antes do desenho que precisa deles (uma engasgada só na primeira vez de cada efeito).
 export GPU_CPU_VS=1 GPU_SCALE=1 GPU_SYNC_SHADERS=1
+# Shader novo: compila em segundo plano e o desenho espera no máximo 40 ms por ele (antes a engasgada podia
+# passar de 200 ms); se não ficou pronto, aquele objeto some por alguns quadros. 0 = esperar a compilação inteira.
+export GPU_SHADER_WAIT_MS=40
 # Imagens para as telas pela CPU, mostradas com o OpenGL ES do SDL (o caminho Vulkan direto falha na Mali).
 export GPU_PRESENT_CPU=1 SDL_RENDER_DRIVER=opengles2
 # 30 FPS na velocidade do 3DS: nas cenas pesadas, o desenho de parte dos quadros é pulado (a lógica do jogo continua

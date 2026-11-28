@@ -45,7 +45,7 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
     Japan, Korea). **Only Omega Ruby USA Rev 2 has actually been tested**; the others should work but are untested.
   - The language follows the region: **Japanese** ROMs start in Japanese and **Korean** ones in Korean, with the
     **port menu translated** to match. The others start in English (another language: `RECOMP_LANGUAGE` in the shortcut).
-  - In Alpha Sapphire the port menu's accent color is blue; in Omega Ruby, red.
+  - In Alpha Sapphire the port menu's accent color is blue (`#206DD6`); in Omega Ruby, rosé red (`#FF003B`).
 
 ---
 
@@ -151,7 +151,7 @@ game starts.
 |---|---|
 | Main | **FPS counter** (`30 FPS`, or `20 FPS \| 30 FPS FG` with frame generation: real \| on screen), **Volume**, **Restart game** |
 | Saves | back up now, back up at each launch (the last 3 automatic copies are kept), restore or delete backups |
-| **Image & colors** | presets **Original**, **3DS screen**, **Vivid**, **Extra Vivid**, **Cool** and **Custom**; saturation, contrast, brightness, gamma, color temperature (warm/cool) and sharpness. While this page is open the menu sits on the bottom screen only, and the top screen shows the change live |
+| **Image & colors** | presets **Original**, **3DS screen**, **Vivid**, **Extra Vivid** (both with brightness +2), **Cool** and **Custom**; saturation, contrast, brightness, gamma, color temperature (warm/cool) and sharpness. While this page is open the menu sits on the bottom screen only, and the top screen shows the change live |
 | Graphics | anti-aliasing (everything else is fixed at the values made for the RG DS) |
 | Controls | L2 = 150% turbo (off: L2 is ZL), analog stick sensitivity, **smoothing** and dead zone |
 
@@ -176,6 +176,7 @@ The main ones:
 | `GPU_FRAMESKIP=1` / `RECOMP_VBLANK_CATCHUP=1` / `RECOMP_FRAMEGEN=1` | 3DS speed and 30 images/s in heavy scenes. Delete the line to turn them off |
 | `RECOMP_FRAMEGEN_STRICT=0.055` | how uncertain a generated frame may be before it is replaced by a real one (lower = less distortion, less smooth) |
 | `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | limits of the frame generation pace: drops from 30 to 20 images/s when the game goes over 46 ms a frame and comes back under 40 ms (defaults; higher = stays at 30 longer) |
+| `GPU_SHADER_WAIT_MS=40` | how long a draw waits for a new shader (built in the background) before being skipped: caps the hitches the first time each effect shows up. `0` = wait for the whole build |
 | `RECOMP_DOOR_WIPE=0` | back to the original circle at doors (the default is a black curtain coming down with a soft edge) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | analog stick sensitivity and dead zone |
 | `MODO_DESEMPENHO=1` | CPU and GPU at maximum clock while playing (restored on exit) |

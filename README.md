@@ -46,7 +46,7 @@ e rodar bem no RG DS (GPU Mali-G52, duas telas de 640×480, CPU RK3568).
     mas não foram testadas.
   - O idioma segue a região: ROMs do **Japão** abrem em japonês e as da **Coreia** em coreano, com o **menu do
     porte traduzido** para a mesma língua. As outras abrem em inglês (outro idioma: `RECOMP_LANGUAGE` no atalho).
-  - No Alpha Sapphire, a cor de destaque do menu do porte é azul; no Omega Ruby, vermelha.
+  - No Alpha Sapphire, a cor de destaque do menu do porte é azul (`#206DD6`); no Omega Ruby, vermelho-rosê (`#FF003B`).
 
 ---
 
@@ -150,7 +150,7 @@ aparecem a hora e a bateria. Tudo fica salvo no `settings.ini` e vale na próxim
 |---|---|
 | Principal | **FPS counter** (contador de FPS: `30 FPS`, ou `20 FPS \| 30 FPS FG` com a geração de quadros: reais \| na tela), **Volume**, **Restart game** |
 | Saves | backup agora, backup a cada abertura (guarda as 3 últimas cópias automáticas), restaurar ou apagar backups |
-| **Image & colors** | predefinições **Original**, **3DS screen**, **Vivid**, **Extra Vivid**, **Cool** e **Custom**; saturação, contraste, brilho, gama, temperatura de cor (quente/fria) e nitidez. Enquanto esta página está aberta, o menu fica só na tela de baixo e a de cima mostra a mudança na hora |
+| **Image & colors** | predefinições **Original**, **3DS screen**, **Vivid**, **Extra Vivid** (as duas com brilho +2), **Cool** e **Custom**; saturação, contraste, brilho, gama, temperatura de cor (quente/fria) e nitidez. Enquanto esta página está aberta, o menu fica só na tela de baixo e a de cima mostra a mudança na hora |
 | Graphics | anti-aliasing (o resto fica fixo nos valores feitos para o RG DS) |
 | Controls | L2 = turbo de 150% (desligado: L2 vira o ZL), sensibilidade, **suavização** e zona morta do analógico |
 
@@ -174,6 +174,7 @@ ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale 
 | `GPU_FRAMESKIP=1` / `RECOMP_VBLANK_CATCHUP=1` / `RECOMP_FRAMEGEN=1` | velocidade do 3DS e 30 imagens/s nas cenas pesadas. Apague a linha para desligar |
 | `RECOMP_FRAMEGEN_STRICT=0.055` | quão incerto um quadro gerado pode ser antes de ser trocado pelo real (menor = menos distorção, menos suave) |
 | `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | limites do ritmo da geração de quadros: cai de 30 para 20 imagens/s quando o jogo passa de 46 ms por quadro e volta abaixo de 40 ms (valores padrão; maiores = fica mais tempo em 30) |
+| `GPU_SHADER_WAIT_MS=40` | quanto um desenho espera por um shader novo (compilado em segundo plano) antes de ser pulado: limita as engasgadas da primeira vez de cada efeito. `0` = espera a compilação inteira |
 | `RECOMP_DOOR_WIPE=0` | volta ao círculo original nas portas (o padrão é uma cortina preta que desce com borda suave) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | sensibilidade e zona morta do analógico |
 | `MODO_DESEMPENHO=1` | CPU e GPU na frequência máxima durante o jogo (restaurada ao sair) |
