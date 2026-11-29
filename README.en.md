@@ -24,7 +24,7 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
 | **3DS speed** | the game logic runs at 30 FPS even when not every frame is drawn |
 | **Native vertex programs (AOT)** | the game's vertex programs are translated to native code as you play (step 7) |
 | **Port menu** | Home button: colors (saturation, contrast, gamma, temperature, sharpness), turbo on L2, FPS counter, clock and battery |
-| **Stability** | memory guard, safe settings writes, and protection against a rare sound-queue freeze |
+| **Stability** | memory guard, safe settings writes, music that no longer stutters or doubles in heavy scenes, and protection against a rare sound-queue freeze |
 
 ## Requirements
 
@@ -182,6 +182,7 @@ The main ones:
 | `GPU_TEX_TRUST=1` | textures decoded on the CPU are checked only when the game says it wrote them (not every frame) |
 | `GPU_UI_WAIT_MS=12` | how long the screen waits for the GPU's new image before showing the previous one again (no frozen picture) |
 | `GPU_SHADER_WAIT_MS=40` | how long a draw waits for a new shader (built in the background) before being skipped: caps the hitches the first time each effect shows up. `0` = wait for the whole build |
+| `RECOMP_DSP_WAIT_MS=25` | (default, not needed in the shortcut) how long the sound waits for a late game before moving on: keeps the music from stuttering or playing doubled in heavy scenes. `0` = off |
 | `RECOMP_DOOR_WIPE=0` | back to the original circle at doors (the default is a black curtain coming down with a soft edge) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | analog stick sensitivity and dead zone |
 | `MODO_DESEMPENHO=1` | CPU and GPU at maximum clock while playing (restored on exit) |
@@ -194,6 +195,8 @@ The main ones:
 - **Freezes of several seconds and slow loading:** the game reads its code and data from the SD card. Make sure
   nothing else is reading the card at the same time (for instance a forgotten `dd if=/dev/mmcblk1 ...` test:
   `pidof dd`) and that the card has no errors (`dmesg | grep -i mmc`). A card with bad sectors causes the same freezes.
+- **The music stutters or plays doubled (with a delayed echo):** fixed in v1.1.1. If it still happens, look in
+  `log.txt` for the `voices ... out of step` and `DSP waited for the game` lines and open an issue with them.
 - **The shortcut does not show up:** refresh the game list or reboot the RG DS.
 - **The patch does not apply (step 2):** 3dsrecomp must be at commit `1649de2` with no other changes. Delete
   `/root/oras-rgds/3dsrecomp` and run step 1 again.

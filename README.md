@@ -24,7 +24,7 @@ e rodar bem no RG DS (GPU Mali-G52, duas telas de 640×480, CPU RK3568).
 | **Velocidade do 3DS** | a lógica do jogo roda a 30 FPS mesmo quando nem todo quadro é desenhado |
 | **Vértices nativos (AOT)** | os programas de vértices do jogo são traduzidos para código nativo enquanto você joga (passo 7) |
 | **Menu do porte** | botão Home: cores (saturação, contraste, gama, temperatura, nitidez), turbo no L2, contador de FPS, hora e bateria |
-| **Estabilidade** | proteção de memória, gravação segura das configurações e proteção contra um travamento raro do som |
+| **Estabilidade** | proteção de memória, gravação segura das configurações, música sem travar nem dobrar nas cenas pesadas e proteção contra um travamento raro do som |
 
 ## Requisitos
 
@@ -180,6 +180,7 @@ ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale 
 | `GPU_TEX_TRUST=1` | texturas decodificadas pela CPU conferidas só quando o jogo avisa que as escreveu (não a cada quadro) |
 | `GPU_UI_WAIT_MS=12` | quanto a tela espera a GPU por uma imagem nova antes de mostrar a anterior de novo (evita a imagem parada) |
 | `GPU_SHADER_WAIT_MS=40` | quanto um desenho espera por um shader novo (compilado em segundo plano) antes de ser pulado: limita as engasgadas da primeira vez de cada efeito. `0` = espera a compilação inteira |
+| `RECOMP_DSP_WAIT_MS=25` | (padrão, não precisa estar no atalho) quanto o som espera o jogo atrasado antes de seguir: evita a música travando ou tocando dobrada nas cenas pesadas. `0` = desliga |
 | `RECOMP_DOOR_WIPE=0` | volta ao círculo original nas portas (o padrão é uma cortina preta que desce com borda suave) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | sensibilidade e zona morta do analógico |
 | `MODO_DESEMPENHO=1` | CPU e GPU na frequência máxima durante o jogo (restaurada ao sair) |
@@ -192,6 +193,8 @@ ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale 
 - **Travadas de vários segundos e carregamentos lentos:** o jogo lê o código e os dados do cartão SD. Confira se nada
   mais está lendo o cartão ao mesmo tempo (por exemplo, um teste `dd if=/dev/mmcblk1 ...` esquecido: `pidof dd`) e se
   o cartão não tem erros (`dmesg | grep -i mmc`). Um cartão com setores ruins causa as mesmas travadas.
+- **A música trava ou toca dobrada (com eco atrasado):** corrigido na v1.1.1. Se ainda acontecer, procure no `log.txt`
+  as linhas `voices ... out of step` e `DSP waited for the game` e abra uma issue com elas.
 - **O atalho não aparece:** atualize a lista de jogos ou reinicie o RG DS.
 - **O patch não se aplica (passo 2):** o 3dsrecomp precisa estar no commit `1649de2`, sem outras mudanças. Apague a
   pasta `/root/oras-rgds/3dsrecomp` e rode o passo 1 de novo.
