@@ -12,6 +12,11 @@ e rodar bem no RG DS (GPU Mali-G52, duas telas de 640×480, CPU RK3568).
 > **Este repositório não contém nenhum arquivo do jogo.** Você precisa do seu próprio cartucho de Pokémon Omega Ruby ou Alpha Sapphire
 > e de um dump dele feito por você. Não distribua dumps, executáveis compilados nem os arquivos gerados a partir do jogo.
 
+> [!WARNING]
+> **Ainda podem acontecer travamentos (freezes) espontâneos, principalmente em batalhas.** Eles foram reduzidos ao
+> máximo, mas não eliminados. Salve com frequência e mantenha backup dos seus saves. Se acontecer, abra uma issue com o
+> `log.txt` da pasta do save.
+
 ---
 
 ## Destaques

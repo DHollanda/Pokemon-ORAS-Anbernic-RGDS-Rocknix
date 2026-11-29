@@ -12,6 +12,11 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
 > **This repository contains no game files.** You need your own *Pokémon Omega Ruby* or *Alpha Sapphire* cartridge and a dump you made of
 > it yourself. Do not distribute dumps, compiled executables or any files generated from the game.
 
+> [!WARNING]
+> **Spontaneous freezes can still happen, especially in battles.** They have been reduced as much as possible, but not
+> eliminated. Save often and keep backups of your saves. If one happens, please open an issue with the `log.txt` from
+> the save folder.
+
 ---
 
 ## Highlights
