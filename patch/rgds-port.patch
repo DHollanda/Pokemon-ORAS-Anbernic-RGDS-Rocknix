@@ -544,7 +544,7 @@ index 0000000..7046eae
 +
 +}  // namespace framegen
 diff --git a/runtime/frontend.cpp b/runtime/frontend.cpp
-index 729fe9d..02cb307 100644
+index 729fe9d..e0cd536 100644
 --- a/runtime/frontend.cpp
 +++ b/runtime/frontend.cpp
 @@ -8,13 +8,21 @@
@@ -569,11 +569,18 @@ index 729fe9d..02cb307 100644
  #include <mutex>
  #include <string>
  #include <thread>
-@@ -34,6 +42,11 @@
+@@ -34,6 +42,18 @@
  #include "settings.h"
  #include "stacks.h"
  #include "touch.h"
 +#include "framegen.h"
++#ifdef __linux__
++#include <sys/resource.h>
++#include <sched.h>
++#include <dirent.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
 +
 +namespace gpu {
 +u64 hash_mem(const u8 *p, size_t n);
@@ -581,7 +588,7 @@ index 729fe9d..02cb307 100644
  #include "uiview.h"
  
  using namespace std::chrono;
-@@ -49,8 +62,19 @@ static SDL_Gamepad *pad;
+@@ -49,8 +69,19 @@ static SDL_Gamepad *pad;
  static int scale = 2;
  static u32 shot_frame = 0, shot_from = 0;  // RECOMP_SHOT every n frames, from RECOMP_SHOT_FROM
  static u64 frame_count = 0;
@@ -602,7 +609,7 @@ index 729fe9d..02cb307 100644
  // Screen layouts (F2 or the menu): the logical canvas and where each screen goes on it (w 0: not shown)
  struct ScreenLayout {
      const char *name;
-@@ -65,13 +89,16 @@ static const ScreenLayout kBaseLayouts[] = {
+@@ -65,13 +96,16 @@ static const ScreenLayout kBaseLayouts[] = {
      {"Large top, small bottom", 560, 240, {0, 0, 400, 240}, {400, 120, 160, 120}},
      {"Bottom screen only", 320, 240, {}, {0, 0, 320, 240}},
      {"Stacked, bottom first", 400, 480, {0, 240, 400, 240}, {40, 0, 320, 240}},
@@ -620,7 +627,7 @@ index 729fe9d..02cb307 100644
  constexpr int kTouchLayout = kLayouts - 1;
  static int layout;
  static bool touch_single;  // the touch layout shows one screen at a time (a wide window)
-@@ -311,6 +338,11 @@ void frontend_init() {
+@@ -311,6 +345,11 @@ void frontend_init() {
          SDL_JoystickID *ids = SDL_GetGamepads(&n);
          if (n > 0) pad = SDL_OpenGamepad(ids[0]);
          SDL_free(ids);
@@ -632,7 +639,7 @@ index 729fe9d..02cb307 100644
      }
      if (const char *s = getenv("RECOMP_SCALE")) scale = atoi(s);
      layout = std::clamp(g_settings.layout, 0, frontend_layout_count() - 1);
-@@ -415,6 +447,10 @@ extern std::string g_start_game;  // main.cpp: (multi-game app) the game playing
+@@ -415,6 +454,10 @@ extern std::string g_start_game;  // main.cpp: (multi-game app) the game playing
  #endif
      LOG("frontend: restarting\n");
      unsetenv("RECOMP_INPUT");  // a test script runs once
@@ -643,7 +650,7 @@ index 729fe9d..02cb307 100644
      if (const std::string exe = platform::exe_path(); !exe.empty()) execv(exe.c_str(), g_argv);
      FATAL("cannot restart: %s\n", strerror(errno));
  }
-@@ -605,25 +641,347 @@ static const u32 *bottom_stats(const u32 *img, int w, int h, int &pitch) {
+@@ -605,25 +648,410 @@ static const u32 *bottom_stats(const u32 *img, int w, int h, int &pitch) {
  // A screen's new picture (rows `pitch` pixels apart) into its streaming texture, written where the renderer takes it
  // from: SDL_UpdateTexture goes through a staging texture, which costs the Metal renderer several ms for a
  // high-resolution picture.
@@ -744,7 +751,14 @@ index 729fe9d..02cb307 100644
 +    rows((u8 *)dst, dst_pitch);
      SDL_UnlockTexture(t);
  }
++static double g_tex_ms;  // (p46b) this present's time in update_screen_tex
++static void update_screen_tex_(SDL_Texture *t, const u32 *px, int w, int h, int pitch);
 +static void update_screen_tex(SDL_Texture *t, const u32 *px, int w, int h, int pitch) {
++    const auto a = steady_clock::now();
++    update_screen_tex_(t, px, w, h, pitch);
++    g_tex_ms += std::chrono::duration<double, std::milli>(steady_clock::now() - a).count();
++}
++static void update_screen_tex_(SDL_Texture *t, const u32 *px, int w, int h, int pitch) {
 +    if (w * 3 == h * 5) {  // (p32) the top screen (5:3): the doors' curtain, straight, instead of the circle
 +        static std::vector<u32> clean, cur;  // the last picture before the door (the game stops drawing the scene)
 +        const int c = gpu::door_wipe_cover();
@@ -840,7 +854,22 @@ index 729fe9d..02cb307 100644
 +static unsigned long fg_strict;  // made images replaced by a real one (RECOMP_FRAMEGEN_STRICT)
 +static double fg_lp;  // the game's frame time (ms), from the frames done between two drawn ones
 +static const double fg_lead = getenv("RECOMP_FRAMEGEN_LEAD") ? atof(getenv("RECOMP_FRAMEGEN_LEAD")) : 25.0;
++// (p38) RECOMP_FG_FPS: images a second on the screen (made + real), at most; 0: the 30/20 pace
++static const double fg_target = [] {
++    const char *e = getenv("RECOMP_FG_FPS");
++    const double v = e ? atof(e) : 0.0;
++    return v > 0 ? std::clamp(v, 20.0, 59.0) : 0.0;
++}();
++static double fg_wait_last;     // (p39) ms the last new image waited for the worker
++static unsigned long fg_late;    // (p39) images that did not wait for it
 +static void fg_worker() {
++    platform::set_thread_name("framegen");  // (p39) its own name in the stats; below the game's threads
++#ifdef __linux__
++    {
++        const char *e = getenv("RECOMP_FG_NICE");
++        setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), e ? atoi(e) : 10);
++    }
++#endif
 +    for (;;) {
 +        unsigned long job;
 +        {
@@ -888,8 +917,22 @@ index 729fe9d..02cb307 100644
 +    using namespace framegen;
 +    static std::thread worker = std::thread(fg_worker);
 +    {
-+        std::unique_lock<std::mutex> lk(fg_mtx);  // (the last ones still being made: wait for them)
-+        fg_cv.wait(lk, [] { return !fg_busy; });
++        // (the last ones still being made: wait for them, p39: for RECOMP_FG_WAIT_MS at most; then this image goes
++        // up as it is and the next one starts a new pair: the presentation never stalls on the worker)
++        static const int wait_ms = getenv("RECOMP_FG_WAIT_MS") ? atoi(getenv("RECOMP_FG_WAIT_MS")) : 25;
++        const double w0 = fg_now_ms();
++        std::unique_lock<std::mutex> lk(fg_mtx);
++        const bool idle = fg_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [] { return !fg_busy; });
++        fg_wait_last = fg_now_ms() - w0;
++        if (!idle) {
++            lk.unlock();
++            fg_late++;
++            fg.have_prev = false;
++            auto r = fg_buf((size_t)w * h);
++            for (int y = 0; y < h; y++) memcpy(r->data() + (size_t)y * w, img + (size_t)y * pitch, (size_t)w * 4);
++            fg_queue.push_back({r, 0, fg_now_ms() + fg_lead});
++            return;
++        }
 +    }
 +    const double now = fg_now_ms(), dt = now - fg.last_t;
 +    fg.last_t = now;
@@ -916,14 +959,23 @@ index 729fe9d..02cb307 100644
 +        return;
 +    }
 +    fg.period = fg.period > 0 ? fg.period * 0.8 + dt * 0.2 : dt;
-+    if (k > 1) {  // the frames not drawn: made between the two drawn ones
++    // (p38) the images in this span (the made ones and the real one): as many as fit at fg_target a second, the
++    // fraction left carried to the next span; else one for each of the game's frames
++    unsigned long n = k;
++    if (fg_target > 0) {
++        static double carry;
++        const double want = k * std::clamp(fg_lp, 10.0, 100.0) * fg_target / 1000.0 + carry;
++        n = (unsigned long)std::clamp((int)want, 1, 4);
++        carry = std::clamp(want - (double)n, 0.0, 0.99);
++    }
++    if (n > 1) {  // the frames not drawn (or the images between): made between the two drawn ones
 +        std::lock_guard<std::mutex> lk(fg_mtx);
 +        fg_targets.clear();
 +        const unsigned long job = ++fg_job_no;
-+        for (unsigned long i = 1; i < k; i++) {
++        for (unsigned long i = 1; i < n; i++) {
 +            auto m = fg_buf((size_t)w * h);
 +            *m = fg.a.px;  // (until made, or if it cannot be: the earlier image)
-+            fg_targets.push_back({(float)i / k, m});
++            fg_targets.push_back({(float)i / n, m});
 +            fg_queue.push_back({m, job, now + fg_lead});
 +        }
 +        fg_job = fg_busy = true;
@@ -946,7 +998,24 @@ index 729fe9d..02cb307 100644
 +    static unsigned long since = 99, presents, shown, gaps[5], last_made;
 +    since++;
 +    presents++;
-+    while (fg_queue.size() > 4) fg_queue.pop_front();  // (the oldest: the delay does not grow)
++    while (fg_queue.size() > (fg_target > 0 ? 6u : 4u)) fg_queue.pop_front();  // (the oldest: the delay does not grow)
++    if (fg_target > 0) {  // (p38) one image every 59.83 / fg_target VBlanks (45: 1, 1, 2 VBlanks apart)
++        static double phase;
++        const double iv = 59.83 / fg_target;
++        phase = std::min(phase + 1, iv + 1);  // (an empty queue for a while: no burst afterwards)
++        if (phase >= iv - 1e-6 && !fg_queue.empty()) {
++            const FgShow &f = fg_queue.front();
++            if (fg_now_ms() >= f.ready_at && (!f.job || fg_job_done.load() >= f.job || since >= 4)) {
++                update_screen_tex(tex, f.px->data(), fg.w, fg.h, fg.w);
++                fg_queue.pop_front();
++                gaps[std::min(since, 5ul) - 1]++;
++                since = 0;
++                shown++;
++                game_frames++;
++                phase -= iv;
++            }
++        }
++    }
 +    // every 2 VBlanks (30 per second) when the game keeps up; else every 3 (20) or 4: an even pace looks smoother
 +    // than 2 and 4 in turn
 +    static unsigned long need = 2;
@@ -957,7 +1026,7 @@ index 729fe9d..02cb307 100644
 +    else if (need == 3 && fg_lp < fg_up) need = 2;
 +    else if (need == 3 && fg_lp > 60) need = 4;
 +    else if (need == 4 && fg_lp < 54) need = 3;
-+    if (since >= need && !fg_queue.empty()) {
++    if (fg_target <= 0 && since >= need && !fg_queue.empty()) {
 +        const FgShow &f = fg_queue.front();
 +        if (fg_now_ms() >= f.ready_at && (!f.job || fg_job_done.load() >= f.job || since >= need + 2)) {
 +            update_screen_tex(tex, f.px->data(), fg.w, fg.h, fg.w);
@@ -970,10 +1039,11 @@ index 729fe9d..02cb307 100644
 +    }
 +    if (presents % 600 == 0) {
 +        LOG("frontend: top screen: %.1f images/s; 1/2/3/4/5+ vblanks apart: %lu/%lu/%lu/%lu/%lu; %lu made (%.1f ms "
-+            "a pair), %lu pairs not made, %lu too unsure\n",
++            "a pair), %lu pairs not made, %lu too unsure, %lu late\n",
 +            shown * 60.0 / 600, gaps[0], gaps[1], gaps[2], gaps[3], gaps[4], fg.made - last_made,
-+            fg_ms_sum / std::max(1ul, fg.made - last_made), fg_not_made, fg_strict);
++            fg_ms_sum / std::max(1ul, fg.made - last_made), fg_not_made, fg_strict, fg_late);
 +        fg_strict = 0;
++        fg_late = 0;
 +        shown = 0;
 +        for (auto &g : gaps) g = 0;
 +        last_made = fg.made;
@@ -994,7 +1064,7 @@ index 729fe9d..02cb307 100644
      const u64 ver = !fb ? 0 : gpu::use_display_image(fb, f.stride, screen ? 320 : 400, hires.tex ? shown[screen] : 0, [&](const gpu::ScreenImage &si) {
          int pitch = si.pitch;
          const u32 *img = screen == 1 ? bottom_stats(si.px, si.w, si.h, pitch) : si.px;
-@@ -655,13 +1013,37 @@ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires,
+@@ -655,13 +1083,37 @@ static SDL_Texture *upload_screen(SDL_Renderer *r, int screen, ScreenTex &hires,
              hires.w = si.w;
              hires.h = si.h;
          }
@@ -1034,7 +1104,45 @@ index 729fe9d..02cb307 100644
      convert_fb(f, width, buf);
      int pitch = width;
      const u32 *pic = screen == 1 ? bottom_stats(buf, width, 240, pitch) : buf;  // (opaque: no alpha in guest memory)
-@@ -1116,15 +1498,18 @@ static void present() {
+@@ -1111,23 +1563,69 @@ static bool shot_due(u64 n) {
+     return winshot && (std::string(",") + winshot + ",").find("," + std::to_string(n) + ",") != std::string::npos;
+ }
+ 
++// (p47) RECOMP_STALL_DUMP=<ms>: a present() longer than that -> every thread's stack (gdb) in stall_<n>.txt
++static std::atomic<long long> present_since{0};  // (steady ns; 0: not in present)
++static void stall_watch() {
++    const char *e = getenv("RECOMP_STALL_DUMP");
++    if (!e) return;
++    const long long lim = atoll(e) * 1000000ll;
++    const std::string dir = getenv("RECOMP_STALL_DUMP_DIR") ? getenv("RECOMP_STALL_DUMP_DIR") : ".";
++    std::thread([lim, dir] {
++        platform::set_thread_name("stall-watch");
++        int n = 0;
++        long long dumped_for = 0;
++        while (n < 3) {
++            std::this_thread::sleep_for(milliseconds(200));
++            const long long s0 = present_since.load();
++            const long long now = steady_clock::now().time_since_epoch().count();
++            if (!s0 || s0 == dumped_for || now - s0 < lim) continue;
++            dumped_for = s0;
++            n++;
++            LOG("frontend: present stalled %.0f ms: threads -> %s/stall_%d.txt\n", (now - s0) / 1e6, dir.c_str(), n);
++            char cmd[512];
++            snprintf(cmd, sizeof cmd,
++                     "timeout 60 gdb -p %d -batch -ex 'set pagination off' -ex 'thread apply all bt 16' > '%s/stall_%d.txt' 2>&1",
++                     (int)getpid(), dir.c_str(), n);
++            if (system(cmd) != 0) LOG("frontend: stall dump: gdb failed\n");
++        }
++    }).detach();
++}
+ static void present() {
+     static u32 top[400 * 240], bottom[320 * 240];
++    static const bool watch_started = (stall_watch(), true);
++    (void)watch_started;
++    struct Since {
++        Since() { present_since = steady_clock::now().time_since_epoch().count(); }
++        ~Since() { present_since = 0; }
++    } since_guard;
      // faster than the 3DS: draw at most every 12 ms (a display shows no more), except the frames being captured
      static auto last_drawn = steady_clock::now();
      const auto t = steady_clock::now();
@@ -1046,15 +1154,28 @@ index 729fe9d..02cb307 100644
      }
      last_drawn = t;
 +    fg_sync();
++    fg_wait_last = 0;
++    g_tex_ms = 0;
      SDL_Texture *t_top = upload_screen(renderer, 0, hi_top, tex_top, top);
++    const double top_tex_ms = g_tex_ms;
++    const auto t1 = steady_clock::now();
      SDL_Texture *t_bottom = window2 ? upload_screen(renderer2, 1, hi_bottom2, tex_bottom2, bottom)
                                      : upload_screen(renderer, 1, hi_bottom, tex_bottom, bottom);
++    const auto t2 = steady_clock::now();
 +    color_refresh(t_top);  // (p26: the image settings changed in the menu)
 +    color_refresh(t_bottom);
      gpu::present_images_done();
      {
          const double ms = std::chrono::duration<double, std::milli>(steady_clock::now() - t).count();
-@@ -1350,8 +1735,8 @@ static u32 host_input(float &rsx, float &rsy) {
++        if (ms > 100) {  // (p39) where a slow image went
++            auto d = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
++            LOG("frontend: slow image %.0f ms (framegen wait %.0f, top %.0f [textures %.0f], bottom %.0f, colors %.0f)\n",
++                ms, fg_wait_last, d(t, t1), top_tex_ms, d(t1, t2), d(t2, steady_clock::now()));
++        }
+         ui_times.get += ms;
+         ui_times.get_max = std::max(ui_times.get_max, ms);
+         ui_times.frames++;
+@@ -1350,8 +1848,8 @@ static u32 host_input(float &rsx, float &rsy) {
          }
      if (!pad) return h;
      const std::pair<SDL_GamepadButton, u32> btns[] = {
@@ -1065,7 +1186,7 @@ index 729fe9d..02cb307 100644
          {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, H_R}, {SDL_GAMEPAD_BUTTON_START, H_START},
          {SDL_GAMEPAD_BUTTON_BACK, H_BACK}, {SDL_GAMEPAD_BUTTON_DPAD_UP, H_DUP},
          {SDL_GAMEPAD_BUTTON_DPAD_DOWN, H_DDOWN}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, H_DLEFT},
-@@ -1473,8 +1858,8 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
+@@ -1473,8 +1971,8 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
          auto btn = [&](SDL_GamepadButton b) { return SDL_GetGamepadButton(pad, b); };
          if (btn(SDL_GAMEPAD_BUTTON_EAST)) buttons |= BTN_A;
          if (btn(SDL_GAMEPAD_BUTTON_SOUTH)) buttons |= BTN_B;
@@ -1076,7 +1197,7 @@ index 729fe9d..02cb307 100644
          if (btn(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) buttons |= BTN_L;
          if (btn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) buttons |= BTN_R;
          if (btn(SDL_GAMEPAD_BUTTON_START)) buttons |= BTN_START;
-@@ -1484,13 +1869,43 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
+@@ -1484,13 +1982,43 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16
          if (btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) buttons |= BTN_LEFT;
          if (btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) buttons |= BTN_RIGHT;
          // (while aiming the triggers fire (L) and play R, as the shoulders do: a shooter's hands)
@@ -1122,7 +1243,48 @@ index 729fe9d..02cb307 100644
      }
      for (auto &e : script)
          if (frame_count >= e.frame && frame_count < e.frame + e.dur) {
-@@ -1633,7 +2048,7 @@ static void audio_thread() {
+@@ -1567,8 +2095,40 @@ static void swap_screens() {
+ 
+ // (everything queued for the GX thread wakes it: the timeout is only a safety net)
+ constexpr milliseconds kGxIdlePoll{100};
++// (p40) RECOMP_GX_CORE=n: the gx thread alone on CPU core n, every other thread of the process on the others
++static const int gx_core = getenv("RECOMP_GX_CORE") ? atoi(getenv("RECOMP_GX_CORE")) : -1;
++static std::atomic<long> gx_tid{0};
++static void pin_threads() {
++#ifdef __linux__
++    if (gx_core < 0 || !gx_tid) return;
++    const long n = sysconf(_SC_NPROCESSORS_CONF);
++    if (gx_core >= n || n < 2) return;
++    cpu_set_t only, rest;
++    CPU_ZERO(&only);
++    CPU_ZERO(&rest);
++    CPU_SET(gx_core, &only);
++    for (int c = 0; c < n; c++)
++        if (c != gx_core) CPU_SET(c, &rest);
++    int others = 0;
++    if (DIR *d = opendir("/proc/self/task")) {
++        while (dirent *e = readdir(d)) {
++            const long tid = atol(e->d_name);
++            if (tid <= 0) continue;
++            const bool gx = tid == gx_tid.load();
++            if (sched_setaffinity((pid_t)tid, sizeof(cpu_set_t), gx ? &only : &rest) == 0 && !gx) others++;
++        }
++        closedir(d);
++    }
++    static bool told;
++    if (!told) told = true, LOG("frontend: gx thread alone on CPU core %d (%d other threads elsewhere)\n", gx_core, others);
++#endif
++}
+ static void gpu_thread() {
+     platform::set_thread_name("gx");
++#ifdef __linux__
++    gx_tid = (long)syscall(SYS_gettid);
++    pin_threads();
++#endif
+     platform::set_thread_interactive();
+     for (;;) {
+         {
+@@ -1633,7 +2193,7 @@ static void audio_thread() {
      platform::set_thread_interactive();
      auto next = steady_clock::now();
      for (;;) {
@@ -1131,10 +1293,68 @@ index 729fe9d..02cb307 100644
          std::this_thread::sleep_until(next);
          if (paused) {
              next = steady_clock::now();
-@@ -1647,6 +2062,50 @@ void watch_init();
+@@ -1647,16 +2207,139 @@ void watch_init();
  void watch_report();
  void watch_poll();
  
++// (p37) VBlank on a thread of its own: the game's time no longer depends on the presentation (a slow image or a
++// present that waited made the main loop late, and the VBlanks it was late for were lost for good: the game ran at
++// 55-85% of its speed in those moments). Same catch-up (RECOMP_VBLANK_CATCHUP) and turbo as the main loop had.
++// RECOMP_VBLANK_THREAD=0: the main loop delivers them, as before.
++static std::atomic<unsigned long long> vb_given{0};
++static void vblank_thread(bool vb_catchup) {
++    platform::set_thread_name("vblank");
++    platform::set_thread_interactive();
++    const auto base = nanoseconds(16715000);  // 59.83 Hz
++    int owed = 0;
++    unsigned long late = 0;
++    unsigned long long n = 0;
++    auto next = steady_clock::now() + base;
++    for (;;) {
++        const auto now = steady_clock::now();
++        if (now < next) {
++            if (owed > 0 && !paused) {  // a VBlank the busy game would have missed: as soon as it waits
++                if (!kernel::guest_busy() && !kernel::gsp_gx_pending()) {
++                    kernel::gsp_vblank();
++                    vb_given++;
++                    owed--;
++                    late++;
++                } else {
++                    std::this_thread::sleep_for(microseconds(250));
++                }
++                continue;
++            }
++            std::this_thread::sleep_until(next);
++            continue;
++        }
++        if (in_background) {
++            std::this_thread::sleep_for(milliseconds(50));
++            next = steady_clock::now() + base;
++            continue;
++        }
++        const int sp = speed_now();
++        // faster than the 3DS: the next VBlank waits until the game has finished its frame (up to one 3DS frame)
++        if (sp > 100 && !paused && now < next + base && (kernel::guest_busy() || kernel::gsp_gx_pending())) {
++            std::this_thread::sleep_for(microseconds(100));
++            continue;
++        }
++        if (!paused) {
++            if (vb_catchup && owed < 2 && (kernel::guest_busy() || kernel::gsp_gx_pending())) {
++                owed++;
++            } else {
++                kernel::gsp_vblank();
++                vb_given++;
++            }
++            if (vb_catchup && ++n % 600 == 0)
++                LOG("frontend: VBlank catch-up: %lu of the last 600 delivered late\n", late), late = 0;
++        } else {
++            owed = 0;
++        }
++        next += nanoseconds(16715000ll * 100 / sp);
++        if (now > next + base * 4) next = now + base;  // (the system stopped us: no burst afterwards)
++    }
++}
++
 +// (p26) The RG DS's Home button is a device of its own ("adc-keys-home", one key: BTN_Z) that SDL sees neither as a
 +// keyboard nor as a gamepad: read straight from /dev/input (without grabbing it). RECOMP_HOME_DEVICE names another.
 +static void home_button_thread() {
@@ -1180,9 +1400,15 @@ index 729fe9d..02cb307 100644
 +}
 +
  void frontend_run() {
++    // (p48) the presentation thread as high as the game's own threads: since the VBlank has its own thread (p37)
++    // they no longer wait for it, and at a normal priority it was left seconds without a CPU
++    if (!(getenv("RECOMP_MAIN_PRIORITY") && atoi(getenv("RECOMP_MAIN_PRIORITY")) == 0)) {
++        platform::set_thread_interactive();
++        LOG("frontend: presentation thread at high priority\n");
++    }
      parse_script();
      watch_init();
-@@ -1654,9 +2113,18 @@ void frontend_run() {
+     const bool det = kernel::deterministic();
      if (!det) {
          std::thread(audio_thread).detach();
          std::thread(hid_thread).detach();
@@ -1198,15 +1424,21 @@ index 729fe9d..02cb307 100644
 +    // lists a frame, the title screen, never left the queue empty)
 +    int vb_owed = 0;
 +    unsigned long vb_late = 0;
++    // (p37) the VBlanks on their own thread (not in the deterministic mode: there they follow virtual time)
++    const bool vb_thread_on = !det && !(getenv("RECOMP_VBLANK_THREAD") && atoi(getenv("RECOMP_VBLANK_THREAD")) == 0);
++    if (vb_thread_on) {
++        std::thread(vblank_thread, vb_catchup).detach();
++        LOG("frontend: VBlank on its own thread\n");
++    }
      auto next_vblank = steady_clock::now() + frame;
      auto next_time = steady_clock::now();
      u64 max_frames = 0;
-@@ -1667,12 +2135,23 @@ void frontend_run() {
+@@ -1667,12 +2350,23 @@ void frontend_run() {
              det_frame_wait();
          } else {
              if (now < next_vblank) {
 +                // (RECOMP_VBLANK_CATCHUP) a VBlank the busy game would have missed: as soon as it waits
-+                if (vb_owed > 0 && !paused) {
++                if (vb_owed > 0 && !paused && !vb_thread_on) {
 +                    if (!kernel::guest_busy() && !kernel::gsp_gx_pending()) {
 +                        kernel::gsp_vblank();
 +                        vb_owed--;
@@ -1222,11 +1454,11 @@ index 729fe9d..02cb307 100644
              // faster than the 3DS: the next VBlank waits until the game has finished its frame (for up to one 3DS
              // frame), so it never falls behind and plays the same at any speed
 -            if (g_settings.speed > 100 && !paused && now < next_vblank + nanoseconds(16715000) &&
-+            if (speed_now() > 100 && !paused && now < next_vblank + nanoseconds(16715000) &&
++            if (!vb_thread_on && speed_now() > 100 && !paused && now < next_vblank + nanoseconds(16715000) &&
                  (kernel::guest_busy() || kernel::gsp_gx_pending())) {
                  std::this_thread::sleep_for(microseconds(100));
                  continue;
-@@ -1772,6 +2251,18 @@ void frontend_run() {
+@@ -1772,6 +2466,18 @@ void frontend_run() {
                  continue;
              }
              if (menu::handle_event(ev)) continue;
@@ -1245,7 +1477,7 @@ index 729fe9d..02cb307 100644
              if (touch::enabled()) {  // fingers; the mouse events iOS makes from them were only for the menu
                  if (!menu::is_open() && !menu::keyboard_open() && touch::handle_event(ev)) continue;
                  if (((ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) && ev.button.which == SDL_TOUCH_MOUSEID) ||
-@@ -1858,19 +2349,35 @@ void frontend_run() {
+@@ -1858,19 +2564,35 @@ void frontend_run() {
              }
          }
          if (touch::take_menu()) menu::toggle();
@@ -1284,12 +1516,12 @@ index 729fe9d..02cb307 100644
                            steady_clock::now() >= vsync_held_until;
              v != vsync) {
              vsync = v;
-@@ -1891,7 +2398,12 @@ void frontend_run() {
+@@ -1891,7 +2613,12 @@ void frontend_run() {
                  std::lock_guard<std::mutex> lk(input_m);
                  input_now = {b, cx, cy, touch, tx, ty, sx, sy};
              }
 -            if (!paused) kernel::gsp_vblank();  // the game waits for VBlank, so it stops while the menu is open
-+            if (!paused) {  // the game waits for VBlank, so it stops while the menu is open
++            if (!paused && !vb_thread_on) {  // the game waits for VBlank, so it stops while the menu is open
 +                if (vb_catchup && vb_owed < 2 && (kernel::guest_busy() || kernel::gsp_gx_pending())) vb_owed++;
 +                else kernel::gsp_vblank();
 +                if (vb_catchup && frame_count % 600 == 0)
@@ -1298,12 +1530,13 @@ index 729fe9d..02cb307 100644
              profile::update();
              uiview::keep_filling(renderer);
              update_touch_layout();
-@@ -1933,16 +2445,21 @@ void frontend_run() {
+@@ -1933,16 +2660,22 @@ void frontend_run() {
              constexpr u64 kFramesPerSecond = 60;  // (deterministic mode: the shared page's clock once a second)
              if (det ? frame_count % kFramesPerSecond == 0 : now >= next_time) {
                  update_shared_page_time();
 +                static int prof_s;
-+                if (++prof_s % 20 == 0) platform::prof_dump();  // (RECOMP_PROF: the samples so far, every 20 s)
++                if (++prof_s % 20 == 0) platform::prof_dump();
++                if (prof_s % 5 == 0) pin_threads();  // (p40: threads made since)  // (RECOMP_PROF: the samples so far, every 20 s)
                  next_time = now + seconds(1);
                  static u64 last_game_frames;
                  menu::set_fps((float)(game_frames - last_game_frames));
@@ -1321,6 +1554,19 @@ index 729fe9d..02cb307 100644
                      wd_lists = kernel::gx_stats.cmdlists;
                      wd_quiet = 0;
                  } else if (++wd_quiet == 5 && frame_count > 600) {
+@@ -1961,6 +2694,12 @@ void frontend_run() {
+                         (unsigned long long)(frame_count - last_frames), span, (unsigned long long)(game_frames - last_games),
+                         (unsigned long long)(lists - last_lists), (unsigned long long)(xf - last_xfers),
+                         (ns - last_ns) / (span * 1e6));
++                    if (vb_thread_on) {  // (p37)
++                        static unsigned long long last_vb;
++                        const unsigned long long g = vb_given.load();
++                        LOG("[stats] game VBlanks %llu/%.0fs\n", g - last_vb, span);
++                        last_vb = g;
++                    }
+                     if (ui_times.frames) {
+                         const UiTimes &u = ui_times;
+                         LOG("[stats] UI: images %.1f ms (max %.1f), present %.1f ms (max %.1f), %d of %d with vsync\n",
 diff --git a/runtime/gpu/fsgen.cpp b/runtime/gpu/fsgen.cpp
 index 32c1d5d..bed5826 100644
 --- a/runtime/gpu/fsgen.cpp
@@ -1355,7 +1601,7 @@ index cb551d1..35a828f 100644
  // the fragment shader: Metal's fs_main, or (GLSL) a Vulkan fragment shader. Its resources in GLSL (set 0): the
  // Uni block at binding 0, the LUT and fog LUT buffers at 1 and 2, textures t0-t2 at 3-5 with samplers s0-s2 at
 diff --git a/runtime/gpu/gpu.cpp b/runtime/gpu/gpu.cpp
-index 7c40e83..4586dae 100644
+index 7c40e83..5b3aecf 100644
 --- a/runtime/gpu/gpu.cpp
 +++ b/runtime/gpu/gpu.cpp
 @@ -474,6 +474,8 @@ void handle_special(u32 id, u32 value) {
@@ -1367,7 +1613,19 @@ index 7c40e83..4586dae 100644
          vtx_draw(id == R::DRAW_INDEXED);
          break;
      case R::GS + R::SH_BOOL:
-@@ -578,9 +580,11 @@ void process_command_list(u32 paddr, u32 size_bytes) {
+@@ -563,6 +565,11 @@ void init() {
+     init_special();
+     g_stats = getenv("GPU_STATS") != nullptr;
+     g_trace = getenv("GPU_TRACE") != nullptr;
++    // (p42) GPU_TEX_TRUST=1: the texture cache believes the invalidations (no hash of each texture every frame)
++    if (getenv("GPU_TEX_TRUST") && atoi(getenv("GPU_TEX_TRUST"))) {
++        set_trust_invalidations(true);
++        LOG("gpu: texture cache trusts the invalidations (GPU_TEX_TRUST)\n");
++    }
+     pool_init();
+     raster_init();
+ }
+@@ -578,9 +585,11 @@ void process_command_list(u32 paddr, u32 size_bytes) {
      g.ds_version = 0;
      static const double hitch_ms = getenv("GPU_HITCH_MS") ? atof(getenv("GPU_HITCH_MS")) : 0;
      const double t0 = g_stats || hitch_ms ? now_ms() : 0;
@@ -2009,8 +2267,92 @@ index 69f8098..53e1e4f 100644
 +}
 +
  }  // namespace gpu
+diff --git a/runtime/gpu/texture.cpp b/runtime/gpu/texture.cpp
+index 6915009..d628e57 100644
+--- a/runtime/gpu/texture.cpp
++++ b/runtime/gpu/texture.cpp
+@@ -121,6 +121,41 @@ namespace {
+ std::unordered_map<u64, std::unique_ptr<TexEntry>> cache;
+ u64 epoch = 1;
+ size_t total_bytes = 0;
++// (p41) the entries by the 4 KiB pages of physical memory they cover, for texcache_invalidate
++constexpr u32 kIdxBase = 0x18000000, kIdxEnd = 0x30000000, kIdxShift = 12;
++std::vector<std::vector<TexEntry *>> tex_pages;
++std::vector<TexEntry *> tex_outside;  // (entries not wholly in that range: always looked at)
++bool idx_range(u32 addr, u32 size, u32 &p0, u32 &p1) {
++    if (!size || addr < kIdxBase || (u64)addr + size > kIdxEnd) return false;
++    p0 = (addr - kIdxBase) >> kIdxShift;
++    p1 = (addr + size - 1 - kIdxBase) >> kIdxShift;
++    return true;
++}
++void idx_add(TexEntry *e) {
++    u32 p0, p1;
++    if (!idx_range(e->addr, e->size, p0, p1)) {
++        tex_outside.push_back(e);
++        return;
++    }
++    if (tex_pages.empty()) tex_pages.resize((kIdxEnd - kIdxBase) >> kIdxShift);
++    for (u32 q = p0; q <= p1; q++) tex_pages[q].push_back(e);
++}
++void idx_del(TexEntry *e) {
++    auto drop = [e](std::vector<TexEntry *> &v) {
++        for (size_t i = 0; i < v.size(); i++)
++            if (v[i] == e) {
++                v[i] = v.back();
++                v.pop_back();
++                return;
++            }
++    };
++    u32 p0, p1;
++    if (!idx_range(e->addr, e->size, p0, p1)) {
++        drop(tex_outside);
++        return;
++    }
++    for (u32 q = p0; q <= p1 && q < tex_pages.size(); q++) drop(tex_pages[q]);
++}
+ }  // namespace
+ 
+ double g_tex_decode_ms = 0;
+@@ -156,6 +191,7 @@ void texcache_trim() {
+     for (auto it = cache.begin(); it != cache.end();) {
+         if (it->second->last_use + 2 < use_counter) {
+             for (auto &l : it->second->lv) total_bytes -= l.data.size() * 4;
++            idx_del(it->second.get());  // (p41)
+             it = cache.erase(it);
+         } else {
+             ++it;
+@@ -164,10 +200,17 @@ void texcache_trim() {
+ }
+ 
+ void texcache_invalidate(u32 paddr, u32 size) {
+-    for (auto &kv : cache) {
+-        TexEntry &e = *kv.second;
+-        if (e.addr < paddr + size && paddr < e.addr + e.size) e.stale = true;
+-    }
++    // (p41) only the entries on the pages written (and those outside the index)
++    auto mark = [paddr, size](TexEntry *e) {
++        if (e->addr < paddr + size && paddr < e->addr + e->size) e->stale = true;
++    };
++    for (TexEntry *e : tex_outside) mark(e);
++    if (tex_pages.empty() || !size) return;
++    const u64 lo = std::max<u64>(paddr, kIdxBase), hi = std::min<u64>((u64)paddr + size, kIdxEnd);
++    if (lo >= hi) return;
++    const u32 p0 = (u32)((lo - kIdxBase) >> kIdxShift), p1 = (u32)((hi - 1 - kIdxBase) >> kIdxShift);
++    for (u32 q = p0; q <= p1; q++)
++        for (TexEntry *e : tex_pages[q]) mark(e);
+ }
+ 
+ const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
+@@ -184,6 +227,7 @@ const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
+         u32 size = 0;
+         for (u32 l = 0; l < levels; l++) size += texture_level_bytes(w >> l, h >> l, fmt);
+         slot->size = size;
++        idx_add(slot.get());  // (p41)
+     }
+     TexEntry &e = *slot;
+     e.last_use = use_counter;
 diff --git a/runtime/gpu/transfer.cpp b/runtime/gpu/transfer.cpp
-index ab749c5..4c0d135 100644
+index ab749c5..2c6f5a1 100644
 --- a/runtime/gpu/transfer.cpp
 +++ b/runtime/gpu/transfer.cpp
 @@ -1,7 +1,12 @@
@@ -2026,7 +2368,39 @@ index ab749c5..4c0d135 100644
  
  #include "gpu/pica.h"
  
-@@ -20,8 +25,95 @@ static void fill_pattern(u8 *s, u32 len, const u8 *pattern, u32 n) {
+@@ -12,6 +17,31 @@ namespace gpu {
+ static void fill_pattern(u8 *s, u32 len, const u8 *pattern, u32 n) {
+     len -= len % n;
+     if (!len) return;
++    // (p44) without reading the destination back: bytes all equal -> memset; 2 or 4 bytes -> 8-byte words
++    bool same = true;
++    for (u32 i = 1; i < n; i++) same &= pattern[i] == pattern[0];
++    if (same) {
++        memset(s, pattern[0], len);
++        return;
++    }
++    if (n == 2 || n == 4) {
++        u8 w8[8];
++        for (u32 i = 0; i < 8; i++) w8[i] = pattern[i % n];
++        u64 w;
++        memcpy(&w, w8, 8);
++        u32 i = 0;
++        for (; i < len && ((uintptr_t)(s + i) & 7); i++) s[i] = pattern[i % n];  // (to an 8-byte boundary)
++        const u32 sh = i % n;  // (the pattern's phase there)
++        if (sh) {
++            for (u32 k = 0; k < 8; k++) w8[k] = pattern[(k + sh) % n];
++            memcpy(&w, w8, 8);
++        }
++        u64 *q = (u64 *)(s + i);
++        const u32 words = (len - i) / 8;
++        for (u32 k = 0; k < words; k++) q[k] = w;
++        for (i += words * 8; i < len; i++) s[i] = pattern[i % n];
++        return;
++    }
+     memcpy(s, pattern, n);
+     for (u32 done = n; done < len;) {
+         const u32 k = std::min(done, len - done);
+@@ -20,8 +50,95 @@ static void fill_pattern(u8 *s, u32 len, const u8 *pattern, u32 n) {
      }
  }
  
@@ -2122,7 +2496,7 @@ index ab749c5..4c0d135 100644
      ensure_init();
      u8 *s = pptr(start), *e = pptr(end - 1);
      if (!s || !e || end <= start) {
-@@ -33,9 +125,11 @@ void memory_fill(u32 start, u32 end, u32 value, u32 control) {
+@@ -33,9 +150,11 @@ void memory_fill(u32 start, u32 end, u32 value, u32 control) {
      hw_poll();
      hw_guest_prewrite(start, len);
      const u8 pattern[4] = {(u8)value, (u8)(value >> 8), (u8)(value >> 16), (u8)(value >> 24)};  // little-endian
@@ -2135,7 +2509,7 @@ index ab749c5..4c0d135 100644
  }
  
  namespace {
-@@ -173,6 +267,24 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+@@ -173,6 +292,24 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
      const u32 in_w = in_dims & 0xffff, in_h = in_dims >> 16;
      const u32 out_w0 = out_dims & 0xffff, out_h0 = out_dims >> 16;
      if (!in_w || !in_h || !out_w0 || !out_h0) return;
@@ -2160,7 +2534,7 @@ index ab749c5..4c0d135 100644
      const bool flip = flags & 1, crop = (flags >> 2) & 1;
      const u32 in_fmt = (flags >> 8) & 7, out_fmt = (flags >> 12) & 7;
      const u32 scaling = (flags >> 24) & 3;
-@@ -182,7 +294,10 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+@@ -182,7 +319,10 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
      }
      const u32 ibpp = pixel_bytes(in_fmt), obpp = pixel_bytes(out_fmt);
      if (flip && crop) out_paddr += (in_w - out_w0) * (out_h0 - 1) * obpp;
@@ -2172,7 +2546,7 @@ index ab749c5..4c0d135 100644
      raster_flush_touching(out_paddr, out_w0 * out_h0 * obpp);
      hw_poll();
      const u8 *src = pptr(in_paddr);
-@@ -196,8 +311,8 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
+@@ -196,8 +336,8 @@ void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u3
      const u32 out_w = out_w0 >> hs, out_h = out_h0 >> vs;
      // from a render target the GPU is still drawing: finished asynchronously
      if (hw_defer_transfer(in_paddr, out_paddr, in_dims, out_dims, flags, out_w * out_h * obpp)) return;
@@ -2618,7 +2992,7 @@ index 0000000..91dff8d
 +extern const u32 vs_aot_count;
 +}  // namespace gpu
 diff --git a/runtime/gpu/vulkan.cpp b/runtime/gpu/vulkan.cpp
-index f02f23e..faa3d6e 100644
+index f02f23e..d759025 100644
 --- a/runtime/gpu/vulkan.cpp
 +++ b/runtime/gpu/vulkan.cpp
 @@ -70,6 +70,8 @@ VkPhysicalDeviceProperties props;
@@ -2703,7 +3077,18 @@ index f02f23e..faa3d6e 100644
  // a full barrier: everything recorded before (and submitted earlier) happens before everything after
  void barrier(VkCommandBuffer cb) {
      VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-@@ -476,7 +528,7 @@ VkShaderModule make_module(const std::vector<u32> &spv) {
+@@ -285,7 +337,10 @@ VkCommandBuffer rec() {
+ }
+ 
+ // submits the command buffer being recorded; its timeline value (the last one if nothing was recorded)
++int lists_held = 0;        // (p49) the game's command lists recorded and not yet sent
++double list_held_at = 0;   // (p49) when the last of them ended
+ u64 submit() {
++    lists_held = 0;  // (p49: the lists held back go with it)
+     if (!cur) return tl_submitted;
+     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};  // results the CPU reads once it completes
+     mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+@@ -476,7 +531,7 @@ VkShaderModule make_module(const std::vector<u32> &spv) {
  }
  
  // compute kernels: storage buffers 0-3, storage images 4-5, push constants p, q (uvec4 each)
@@ -2712,7 +3097,7 @@ index f02f23e..faa3d6e 100644
  VkDescriptorSetLayout k_dsl;
  VkPipelineLayout k_layout;
  VkPipeline kpipe[K_COUNT];
-@@ -515,7 +567,7 @@ void dispatch(VkCommandBuffer cb, Kern k, std::initializer_list<KBind> binds, co
+@@ -515,7 +570,7 @@ void dispatch(VkCommandBuffer cb, Kern k, std::initializer_list<KBind> binds, co
          }
          n++;
      }
@@ -2721,7 +3106,7 @@ index f02f23e..faa3d6e 100644
      u32 pc[8] = {};
      memcpy(pc, p, 16);
      if (q) memcpy(pc + 4, q, 16);
-@@ -566,7 +618,7 @@ void tf_dispatch(VkCommandBuffer cb, VkTfKernel k, VkImageView in, VkImageView o
+@@ -566,7 +621,7 @@ void tf_dispatch(VkCommandBuffer cb, VkTfKernel k, VkImageView in, VkImageView o
      w[1].pImageInfo = &ii[1];
      w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
      w[2].pBufferInfo = &bi;
@@ -2730,7 +3115,7 @@ index f02f23e..faa3d6e 100644
      vkCmdPushConstants(cb, tf_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
      vkCmdDispatch(cb, (mw + 15) / 16, (mh + 15) / 16, n);
  }
-@@ -662,7 +714,7 @@ VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, const DrawState *
+@@ -662,7 +717,7 @@ VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, const DrawState *
      vp.viewportCount = 1;
      vp.scissorCount = 1;
      VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -2739,7 +3124,7 @@ index f02f23e..faa3d6e 100644
      rs.polygonMode = VK_POLYGON_MODE_FILL;
      rs.lineWidth = 1.0f;
      VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-@@ -677,7 +729,7 @@ VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, const DrawState *
+@@ -677,7 +732,7 @@ VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, const DrawState *
      } else if (!ds) {
          ca.colorWriteMask = 0xf;
      } else {
@@ -2748,7 +3133,7 @@ index f02f23e..faa3d6e 100644
          if (ds->color_write && ds->need_shade) {
              if (!fs_hw_blend(*ds, fo)) {
                  ca.colorWriteMask = 0xf;  // masking done in the shader
-@@ -880,6 +932,7 @@ void write_back_color(GRT &r) {
+@@ -880,6 +935,7 @@ void write_back_color(GRT &r) {
      encode_guest_color(cb, r, *stage_color);
      wait_value(submit(), "colour write-back", r.addr);
      stage_color->invalidate();
@@ -2756,7 +3141,7 @@ index f02f23e..faa3d6e 100644
      r.hash = copy_hash(pptr(r.addr), stage_color->p, rt_bytes(r));
      r.checked = g_frame.load(std::memory_order_relaxed);
      r.synced = true;
-@@ -910,6 +963,7 @@ void write_back_depth(GRT &r) {
+@@ -910,6 +966,7 @@ void write_back_depth(GRT &r) {
      wait_value(submit(), "depth write-back", r.addr);
      stage_dbytes->invalidate();
      r.gpu_newer = false;
@@ -2764,7 +3149,7 @@ index f02f23e..faa3d6e 100644
      r.hash = copy_hash(p, stage_dbytes->p, rt_bytes(r));
      r.checked = g_frame.load(std::memory_order_relaxed);
      r.synced = true;
-@@ -1294,6 +1348,7 @@ struct Pipe {
+@@ -1294,6 +1351,7 @@ struct Pipe {
      VkPipeline ps = VK_NULL_HANDLE;
      int state = 0;       // 0 queued, 1 compiling, 2 done (ps is null if it failed)
      bool known = false;  // from a pipeline list: wait for it rather than skipping its draws
@@ -2772,7 +3157,7 @@ index f02f23e..faa3d6e 100644
  };
  // (never destroyed: the workers wait on them until the process ends, and glibc's condition variables cannot be
  // destroyed while waited on)
-@@ -1310,7 +1365,7 @@ struct {
+@@ -1310,7 +1368,7 @@ struct {
  
  VkPipeline build_pipeline(const DrawState &ds) {
      const double t0 = now_ms();
@@ -2781,7 +3166,7 @@ index f02f23e..faa3d6e 100644
      const std::string src = gen_fs(ds, fo);
      if (dump_shaders) LOG("gpu vulkan: new fragment shader:\n%s\n", src.c_str());
      VkShaderModule fs = make_module(compile_glsl(src, shaderc_fragment_shader, "fragment shader"));
-@@ -1369,7 +1424,7 @@ void record_key(const std::string &key) {  // (pipe_mtx held)
+@@ -1369,7 +1427,7 @@ void record_key(const std::string &key) {  // (pipe_mtx held)
      pipe_list.record(key);
  }
  void verify_key(const std::string &key, const DrawState &ds) {
@@ -2790,7 +3175,7 @@ index f02f23e..faa3d6e 100644
      const DrawState d = decode_key(key);
      if (fs_key(d) != key) LOG("gpu vulkan: KEY MISMATCH: fs_key(decode_key(k)) != k\n");
      else if (gen_fs(d, fo) != gen_fs(ds, fo)) LOG("gpu vulkan: KEY MISMATCH: decoded state generates another shader\n");
-@@ -1503,6 +1558,14 @@ void pipelines_init() {
+@@ -1503,6 +1561,14 @@ void pipelines_init() {
          now_ms() - t0);
  }
  
@@ -2805,7 +3190,7 @@ index f02f23e..faa3d6e 100644
  Pipe *get_pipeline(const DrawState &ds) {
      const std::string key = fs_key(ds);
      std::unique_lock<std::mutex> lk(pipe_mtx);
-@@ -1513,7 +1576,22 @@ Pipe *get_pipeline(const DrawState &ds) {
+@@ -1513,7 +1579,22 @@ Pipe *get_pipeline(const DrawState &ds) {
          Pipe &p = *(pipe_cache[key] = std::make_unique<Pipe>());
          pstats.fresh++;
          LOG("gpu vulkan: new pipeline %016llx (%u this session)%s\n", (unsigned long long)fnv64(key), pstats.fresh,
@@ -2829,7 +3214,7 @@ index f02f23e..faa3d6e 100644
          if (!sync_shaders) {
              pipe_queue.push_front(key);
              start_workers();
-@@ -1532,7 +1610,7 @@ Pipe *get_pipeline(const DrawState &ds) {
+@@ -1532,7 +1613,7 @@ Pipe *get_pipeline(const DrawState &ds) {
      }
      Pipe &p = *it->second;
      if (p.state == 2) return &p;
@@ -2838,7 +3223,7 @@ index f02f23e..faa3d6e 100644
          pstats.skipped++;
          return nullptr;
      }
-@@ -1608,6 +1686,7 @@ void finalize(PendingXfer &op) {
+@@ -1608,6 +1689,7 @@ void finalize(PendingXfer &op) {
      const u32 nb = rt_bytes(r);
      if (op.rt_writeback && guest_kept(r, "vulkan")) {
          op.gbytes->invalidate();
@@ -2846,7 +3231,7 @@ index f02f23e..faa3d6e 100644
          r.hash = copy_hash(pptr(r.addr), op.gbytes->p, nb);
          r.checked = g_frame.load(std::memory_order_relaxed);
          for (GRT *g : op.restored)  // (made from these bytes before they were in guest memory)
-@@ -1618,6 +1697,7 @@ void finalize(PendingXfer &op) {
+@@ -1618,6 +1700,7 @@ void finalize(PendingXfer &op) {
          return;
      }
      op.obytes->invalidate();
@@ -2854,7 +3239,7 @@ index f02f23e..faa3d6e 100644
      const u64 out_hash = copy_hash(pptr(op.out_paddr), op.obytes->p, op.out_size);
      texcache_invalidate(op.out_paddr, op.out_size);
      rts_overwritten(rts, op.out_paddr, op.out_size);
-@@ -1832,8 +1912,41 @@ struct Snap {
+@@ -1832,8 +1915,41 @@ struct Snap {
      u64 id = 0, version = 0;
  };
  std::unordered_map<u64, Snap> snaps;
@@ -2896,7 +3281,7 @@ index f02f23e..faa3d6e 100644
      if (!r || r->h < h) return nullptr;
      Snap &sn = snaps[(u64)addr << 32 ^ (u64)w << 20 ^ (u64)h << 4 ^ fmt];
      if (!sn.tex || sn.tex->w != w * S || sn.tex->h != h * S) {
-@@ -1975,11 +2088,10 @@ bool init_device() {
+@@ -1975,11 +2091,10 @@ bool init_device() {
      std::vector<VkExtensionProperties> dep(ne);
      vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, dep.data());
      std::vector<const char *> dexts;
@@ -2912,7 +3297,7 @@ index f02f23e..faa3d6e 100644
      // GPU_VK_DISABLE=stencil_export,logic_op,local_read: the paths for devices without them, tried on one with them
      const char *dis = getenv("GPU_VK_DISABLE");
      auto disabled = [&](const char *f) { return dis && strstr(dis, f); };
-@@ -1996,8 +2108,9 @@ bool init_device() {
+@@ -1996,8 +2111,9 @@ bool init_device() {
      const bool lr_ext = has_ext(dep, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
      if (lr_ext) f13.pNext = &lrf;
      vkGetPhysicalDeviceFeatures2(phys, &f2);
@@ -2924,7 +3309,7 @@ index f02f23e..faa3d6e 100644
          LOG("gpu vulkan: %s lacks features this backend needs, using the software renderer\n", props.deviceName);
          return false;
      }
-@@ -2017,8 +2130,8 @@ bool init_device() {
+@@ -2017,8 +2133,8 @@ bool init_device() {
      e12.storageBuffer8BitAccess = VK_TRUE;
      e12.uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess;
      e12.hostQueryReset = f12.hostQueryReset;
@@ -2935,7 +3320,7 @@ index f02f23e..faa3d6e 100644
      e2.features.logicOp = has_logic_op;
      e2.features.samplerAnisotropy = f2.features.samplerAnisotropy;
      e2.features.shaderStorageImageMultisample = f2.features.shaderStorageImageMultisample;
-@@ -2048,7 +2161,11 @@ bool init_device() {
+@@ -2048,7 +2164,11 @@ bool init_device() {
      }
      vkGetDeviceQueue(dev, qfam, present_ok ? 1 : 0, &queue);
      if (present_ok) vkGetDeviceQueue(dev, qfam, 0, &sdl_queue);
@@ -2948,7 +3333,7 @@ index f02f23e..faa3d6e 100644
      // depth / stencil format
      VkFormatProperties fp;
      vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
-@@ -2084,7 +2201,7 @@ bool init_device() {
+@@ -2084,7 +2204,7 @@ bool init_device() {
              b[i] = {i, i < 4 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
                      VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2957,7 +3342,7 @@ index f02f23e..faa3d6e 100644
          ci.bindingCount = 6;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &k_dsl));
-@@ -2102,7 +2219,7 @@ bool init_device() {
+@@ -2102,7 +2222,7 @@ bool init_device() {
              {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
              {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2966,7 +3351,7 @@ index f02f23e..faa3d6e 100644
          ci.bindingCount = 3;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &tf_dsl));
-@@ -2118,7 +2235,7 @@ bool init_device() {
+@@ -2118,7 +2238,7 @@ bool init_device() {
          VkDescriptorSetLayoutBinding b[5];
          for (u32 i = 0; i < 5; i++) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2975,7 +3360,7 @@ index f02f23e..faa3d6e 100644
          ci.bindingCount = 5;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &v_dsl));
-@@ -2141,7 +2258,7 @@ bool init_device() {
+@@ -2141,7 +2261,7 @@ bool init_device() {
              b[i] = {i, t, 1, (VkShaderStageFlags)(i >= 15 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT), nullptr};
          }
          VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2984,7 +3369,7 @@ index f02f23e..faa3d6e 100644
          ci.bindingCount = 18;
          ci.pBindings = b;
          VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &g_dsl));
-@@ -2184,11 +2301,19 @@ bool vk_init() {
+@@ -2184,11 +2304,19 @@ bool vk_init() {
      if (be && (!strcmp(be, "sw") || !strcmp(be, "metal"))) return false;
      if (!init_device()) return false;
      // shaders
@@ -3007,7 +3392,7 @@ index f02f23e..faa3d6e 100644
      for (int i = 0; i < K_COUNT; i++)
          if (!(kpipe[i] = make_kernel((std::string(kVkKernelHead) + ksrc[i]).c_str(), kname[i]))) {
              LOG("gpu vulkan: kernel %s failed, using the software renderer\n", kname[i]);
-@@ -2401,6 +2526,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2401,6 +2529,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
              if (!t.surf || surf_decoded.count(surf_key(t))) continue;
              GRT *r = find_color(rts, t.surf_addr, t.w, t.surf_fmt);
              if (r && r->h >= t.h) continue;
@@ -3015,7 +3400,7 @@ index f02f23e..faa3d6e 100644
              vk_guest_read(t.surf_addr, t.w * t.h * pixel_bytes(cbuf_to_pixfmt(t.surf_fmt)));
              surf_decoded[surf_key(t)] = texcache_get(t.surf_addr, t.w, t.h, t.surf_fmt, 1);
          }
-@@ -2488,7 +2614,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2488,7 +2617,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
                  w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                  w[i].pBufferInfo = &bi[i];
              }
@@ -3024,7 +3409,7 @@ index f02f23e..faa3d6e 100644
              const u32 nt[4] = {g.nverts, 0, 0, 0};
              vkCmdPushConstants(vcb, v_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, nt);
              vkCmdDispatch(vcb, (g.nverts + 63) / 64, 1, 1);
-@@ -2699,7 +2825,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2699,7 +2828,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
                  w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                  w[i].pImageInfo = &ii[i];
              }
@@ -3033,7 +3418,7 @@ index f02f23e..faa3d6e 100644
          };
          if (restore_c) {
              vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_rcolor);
-@@ -2730,7 +2856,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2730,7 +2859,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
                  w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                  w[i].pImageInfo = &ii[i];
              }
@@ -3042,7 +3427,7 @@ index f02f23e..faa3d6e 100644
              vkCmdDraw(cb, 3, 1, 0, 0);  // (without stencil export: depth, stencil 0)
              if (!p_rdepth && dep->fmt == 3) {  // the stencil, bit by bit
                  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_rstencil_bit);
-@@ -2822,7 +2948,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+@@ -2822,7 +2951,7 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
          else put_buf(15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, dummy_buf->b, 0, VK_WHOLE_SIZE);
          put_buf(16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, cbuf.buf->b, cbuf.off, cbytes);
          put_buf(17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ibuf.buf->b, ibuf.off, ibytes);
@@ -3051,7 +3436,40 @@ index f02f23e..faa3d6e 100644
          if (pr.fetch) {  // the destination as earlier draws left it (draws overlapping themselves: not exact)
              VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
              mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-@@ -3094,6 +3220,7 @@ bool vk_gpu_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32
+@@ -2854,6 +2983,10 @@ void vk_flush(const RTConfig &rt, const MBatch &mb) {
+ 
+ void vk_poll() {
+     if (!active) return;
++    if (lists_held && now_ms() - list_held_at > 4.0) {  // (p49) lists held back: sent once the game pauses
++        lists_held = 0;
++        submit();
++    }
+     reap();
+     static double last = now_ms();
+     const double t = now_ms();
+@@ -2890,8 +3023,21 @@ void vk_poll() {
+     }
+ }
+ 
++// (p49) GPU_SUBMIT_LISTS=n: the game's command lists sent to the GPU n at a time (reads, transfers and waits send
++// what was recorded first, as before); the rest goes from vk_poll after 4 ms without a new list
++static const int submit_lists = [] {
++    const char *e = getenv("GPU_SUBMIT_LISTS");
++    const int n = e ? atoi(e) : 1;
++    if (n > 1) LOG("gpu vulkan: command lists sent to the GPU %d at a time (GPU_SUBMIT_LISTS)\n", n);
++    return std::max(1, n);
++}();
+ void vk_end_list() {
+     if (!active) return;
++    if (submit_lists > 1 && ++lists_held < submit_lists) {
++        list_held_at = now_ms();
++        return;
++    }
++    lists_held = 0;
+     submit();
+ }
+ 
+@@ -3094,6 +3240,7 @@ bool vk_gpu_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32
  bool vk_surface_for(u32 addr, u32 w, u32 h, u32 fmt) {
      if (!active || fmt > 4) return false;
      GRT *r = find_color(rts, addr, w, fmt);
@@ -3059,6 +3477,132 @@ index f02f23e..faa3d6e 100644
      if (!r || !gpu_valid(*r) || r->clear_next) return false;
      if (r->h < h) r = grow(*r, h);
      return r != nullptr;
+@@ -3126,6 +3273,36 @@ void vk_display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims,
+     barrier(cb);
+     encode_rot(cb, *src, *buf, rows, TW, flags, row0);
+     const u64 tl = submit();  // (not waited for: the UI waits if it reads the image before the GPU made it)
++    {  // (p46) at most GPU_MAX_INFLIGHT screen images queued on the GPU: the GX thread waits for the oldest
++        static const size_t max_inflight = [] {
++            const char *e = getenv("GPU_MAX_INFLIGHT");
++            return e ? (size_t)atoi(e) : (size_t)4;
++        }();
++        static std::deque<u64> inflight;
++        static double waited_ms, worst_ms;
++        static unsigned long waits, xfers;
++        if (max_inflight) {
++            inflight.push_back(tl);
++            while (inflight.size() > max_inflight) {
++                const u64 old_tl = inflight.front();
++                inflight.pop_front();
++                if (completed_value() >= old_tl) continue;
++                const double t0 = now_ms();
++                wait_value(old_tl);
++                const double w = now_ms() - t0;
++                waited_ms += w;
++                waits++;
++                worst_ms = std::max(worst_ms, w);
++                if (w > 100) LOG("gpu vulkan: GPU queue full: GX waited %.0f ms for the GPU\n", w);
++            }
++            if (++xfers % 600 == 0) {
++                LOG("gpu vulkan: GPU queue full: GX waited %.0f ms (in %lu waits, longest %.0f) in the last 600 transfers\n",
++                    waited_ms, waits, worst_ms);
++                waited_ms = worst_ms = 0;
++                waits = 0;
++            }
++        }
++    }
+     const u32 hs = ((flags >> 24) & 3) ? 1 : 0, vs = ((flags >> 24) & 3) == 2 ? 1 : 0;
+     const u32 out_size = (out_w0 >> hs) * (out_h0 >> vs) * pixel_bytes((flags >> 12) & 7);
+     std::lock_guard<std::mutex> lk(disp_mtx);
+@@ -3144,6 +3321,26 @@ void vk_set_clear_after_top_transfer(bool on) { clear_after_top = on; }
+ void vk_set_key_black_bottom(bool on) { key_black_bottom = on; }
+ 
+ namespace {
++// (p43) GPU_UI_WAIT_MS: with a picture already on the screen, the new one is waited for this long at most
++const double ui_wait_ms = [] {
++    const char *e = getenv("GPU_UI_WAIT_MS");
++    return e ? atof(e) : 12.0;
++}();
++std::atomic<unsigned long> ui_kept{0};
++// timeline value v reached within ms?
++bool wait_value_for(u64 v, double ms) {
++    if (!v || completed_value() >= v) return true;
++    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
++    wi.semaphoreCount = 1;
++    wi.pSemaphores = &timeline;
++    wi.pValues = &v;
++    return vkWaitSemaphores(dev, &wi, (u64)(ms * 1e6)) == VK_SUCCESS;
++}
++void ui_keep_note() {
++    if (++ui_kept % 100 == 1)
++        LOG("gpu vulkan: a screen's new image not ready after %.0f ms: the last one kept (%lu times so far)\n", ui_wait_ms,
++            ui_kept.load());
++}
+ // the image for the framebuffer finished on the GPU, waited for without disp_mtx held
+ bool wait_for_view(u32 fb, u32 stride, u32 lines) {
+     u64 tl;
+@@ -3336,27 +3533,45 @@ bool vk_get_display_image_for(u32 fb_paddr, u32 stride, u32 lines, const u32 **r
+ }
+ 
+ u64 vk_use_display_image(u32 fb_paddr, u32 stride, u32 lines, u64 have, const std::function<void(const ScreenImage &)> &fn) {
+-    if (!wait_for_view(fb_paddr, stride, lines)) return 0;
++    // (p45) disp_mtx only to read the view; the GPU waited for outside it, for a limited time
++    static const double first_wait_ms = [] {
++        const char *e = getenv("GPU_UI_FIRST_WAIT_MS");
++        return e ? atof(e) : 250.0;
++    }();
++    const double limit = ui_wait_ms <= 0 ? 0 : have ? ui_wait_ms : first_wait_ms;
++    const double t0 = now_ms();
+     DisplayView<DisplayImage> v;
+     BufP buf;
+     u32 dw;
+     u64 tl;
+-    {
+-        std::unique_lock<std::mutex> lk(disp_mtx);
+-        if (!displays.view(fb_paddr, stride, lines, v)) return 0;
+-        if (v.key == have) return have;
+-        static int held[2];
+-        int &hc = held[lines == 400 ? 0 : 1];
+-        if (v.d->incomplete && have && hc < 6) {
+-            hc++;
+-            return have;
++    for (;;) {
++        u64 want;
++        {
++            std::unique_lock<std::mutex> lk(disp_mtx);
++            if (!displays.view(fb_paddr, stride, lines, v)) return 0;
++            if (v.key == have) return have;
++            static int held[2];
++            int &hc = held[lines == 400 ? 0 : 1];
++            if (v.d->incomplete && have && hc < 6) {
++                hc++;
++                return have;
++            }
++            want = v.d->tl;
++            if (completed_value() >= want) {
++                hc = 0;
++                tl = want;
++                buf = v.d->buf;
++                dw = v.d->w;
++                disp_reading.push_back(buf.get());
++                break;
++            }
++        }
++        // not finished on the GPU yet: waited for without the lock (the GX thread may need it to send that work)
++        const double left = limit > 0 ? limit - (now_ms() - t0) : 1e12;
++        if (left <= 0 || !wait_value_for(want, left)) {
++            ui_keep_note();
++            return have;  // (the picture on the screen stays; 0: none from the GPU, as when there is no view)
+         }
+-        hc = 0;
+-        tl = v.d->tl;
+-        wait_value(tl);
+-        buf = v.d->buf;
+-        dw = v.d->w;
+-        disp_reading.push_back(buf.get());
+     }
+     buf->invalidate();
+     view_pixels(buf, dw, tl, v, fn);
 diff --git a/runtime/gpu_iface.h b/runtime/gpu_iface.h
 index 168d211..17be6a0 100644
 --- a/runtime/gpu_iface.h

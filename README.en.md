@@ -20,7 +20,7 @@ well, on the RG DS (Mali-G52 GPU, two 640×480 screens, RK3568 CPU).
 |---|---|
 | **Performance** | 30 FPS at the original 3DS speed in towns and routes; battles and heavy scenes assisted by frame skipping + frame generation |
 | **Two screens** | top screen on the top panel, bottom screen (with touch) on the bottom panel |
-| **Frame generation** | the port's own: fills skipped frames with motion-interpolated images, at a steady 30 images/s |
+| **Frame generation** | the port's own: fills skipped frames with motion-interpolated images, up to 32 images/s (adjustable) without taking CPU from the real frames |
 | **3DS speed** | the game logic runs at 30 FPS even when not every frame is drawn |
 | **Native vertex programs (AOT)** | the game's vertex programs are translated to native code as you play (step 7) |
 | **Port menu** | Home button: colors (saturation, contrast, gamma, temperature, sharpness), turbo on L2, FPS counter, clock and battery |
@@ -175,7 +175,12 @@ The main ones:
 |---|---|
 | `GPU_FRAMESKIP=1` / `RECOMP_VBLANK_CATCHUP=1` / `RECOMP_FRAMEGEN=1` | 3DS speed and 30 images/s in heavy scenes. Delete the line to turn them off |
 | `RECOMP_FRAMEGEN_STRICT=0.055` | how uncertain a generated frame may be before it is replaced by a real one (lower = less distortion, less smooth) |
-| `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | limits of the frame generation pace: drops from 30 to 20 images/s when the game goes over 46 ms a frame and comes back under 40 ms (defaults; higher = stays at 30 longer) |
+| `RECOMP_FG_FPS=32` | frame generation's cap on images per second (real + generated). With the game at a real 30 it barely generates; in heavy scenes it fills up to the cap. Higher values (e.g. 45) look smoother, but generation uses more CPU and costs ~2-3 real frames. `0` = the old 30/20 pace |
+| `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | (only with `RECOMP_FG_FPS=0`) limits of the old pace: drops from 30 to 20 images/s when the game goes over 46 ms a frame and comes back under 40 ms |
+| `RECOMP_VBLANK_THREAD=1` | the game's VBlank on its own thread: a slow screen image no longer slows the game down. `0` = the old way |
+| `GPU_SUBMIT_LISTS=6` | command lists sent to the GPU 6 at a time (less time in the Mali driver). `1` = one per list |
+| `GPU_TEX_TRUST=1` | textures decoded on the CPU are checked only when the game says it wrote them (not every frame) |
+| `GPU_UI_WAIT_MS=12` | how long the screen waits for the GPU's new image before showing the previous one again (no frozen picture) |
 | `GPU_SHADER_WAIT_MS=40` | how long a draw waits for a new shader (built in the background) before being skipped: caps the hitches the first time each effect shows up. `0` = wait for the whole build |
 | `RECOMP_DOOR_WIPE=0` | back to the original circle at doors (the default is a black curtain coming down with a soft edge) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | analog stick sensitivity and dead zone |
@@ -186,6 +191,9 @@ The main ones:
 - **After quitting, the EmulationStation screen is black:** press any button.
 - **The game closes by itself:** check the end of `log.txt`. If it shows `guarda_memoria`, the game went over 1.5 GB of
   RAM and was closed to protect the device.
+- **Freezes of several seconds and slow loading:** the game reads its code and data from the SD card. Make sure
+  nothing else is reading the card at the same time (for instance a forgotten `dd if=/dev/mmcblk1 ...` test:
+  `pidof dd`) and that the card has no errors (`dmesg | grep -i mmc`). A card with bad sectors causes the same freezes.
 - **The shortcut does not show up:** refresh the game list or reboot the RG DS.
 - **The patch does not apply (step 2):** 3dsrecomp must be at commit `1649de2` with no other changes. Delete
   `/root/oras-rgds/3dsrecomp` and run step 1 again.
@@ -205,8 +213,11 @@ The main ones:
      - vertices written straight into the batch;
      - annotated screen clears, so memory is not checked every frame;
      - vertex programs translated to C++ (AOT);
-   - **proportional frame skipping**, **no lost VBlanks** and **frame generation** (block-based motion estimation, on
-     its own thread) to keep the 3DS speed and smoothness;
+     - command lists grouped into a single GPU submission; a texture cache indexed by page, with no re-hash every
+       frame; screen clears that do not read memory back;
+   - **proportional frame skipping**, **no lost VBlanks, on a thread of their own** and **frame generation**
+     (block-based motion estimation, on its own thread, with a cap on images per second) to keep the 3DS speed and
+     smoothness; the screen never waits long for the GPU, nor while holding locks the GPU side needs;
    - the **port menu**: color adjustment on the CPU as the picture goes to the screen (per-channel curve + 3×3 color
      matrix + light sharpening, after frame generation), the Home button read straight from `/dev/input`
      (`adc-keys-home`), turbo, clock and battery (`/sys/class/power_supply`);

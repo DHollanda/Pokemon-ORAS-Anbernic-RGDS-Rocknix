@@ -48,8 +48,17 @@ export GPU_PRESENT_CPU=1 SDL_RENDER_DRIVER=opengles2
 export GPU_FRAMESKIP=1 RECOMP_VBLANK_CATCHUP=1 RECOMP_FRAMEGEN=1
 # Quadros gerados muito incertos são trocados pelo quadro real mais próximo (sem distorção).
 export RECOMP_FRAMEGEN_STRICT=0.055
+# Geração de quadros até 32 imagens/s: com o jogo a 30 reais quase não gera (sobra CPU para os quadros reais); nas
+# cenas pesadas completa até 32. 0 volta ao ritmo antigo (30/20).
+export RECOMP_FG_FPS=32
+# VBlank numa thread própria: um engasgo da imagem não rouba tempo do jogo (antes ele ficava mais lento).
+export RECOMP_VBLANK_THREAD=1
+# Listas de comandos enviadas à GPU de 6 em 6 (antes uma por lista, 12-15 por quadro): menos tempo no driver da Mali.
+export GPU_SUBMIT_LISTS=6
 # Render targets conferidos só quando algo os altera (não a cada quadro).
 export GPU_TRUST_RT=1
+# Texturas decodificadas pela CPU conferidas só quando o jogo avisa que as escreveu (não a cada quadro).
+export GPU_TEX_TRUST=1
 # Programas de vértices novos que o jogo usa são gravados aqui; o passo 7 do README os transforma em código nativo.
 export GPU_VS_AOT_DUMP=$GAMEDIR/save/vs_aot_dump.cpp
 # Analógico: ganho 2.0 e zona morta 1800 (andar devagar com pouco curso, normal a partir de ~25%).

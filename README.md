@@ -20,7 +20,7 @@ e rodar bem no RG DS (GPU Mali-G52, duas telas de 640×480, CPU RK3568).
 |---|---|
 | **Desempenho** | 30 FPS na velocidade original do 3DS em cidades e rotas; batalhas e cenas pesadas assistidas por pulo de quadros + geração de quadros |
 | **Duas telas** | tela de cima no painel de cima, tela de baixo (com toque) no painel de baixo |
-| **Geração de quadros** | própria do porte: preenche os quadros pulados com movimento interpolado, ritmo regular de 30 imagens/s |
+| **Geração de quadros** | própria do porte: preenche os quadros pulados com movimento interpolado, até 32 imagens/s (ajustável) sem tirar CPU dos quadros reais |
 | **Velocidade do 3DS** | a lógica do jogo roda a 30 FPS mesmo quando nem todo quadro é desenhado |
 | **Vértices nativos (AOT)** | os programas de vértices do jogo são traduzidos para código nativo enquanto você joga (passo 7) |
 | **Menu do porte** | botão Home: cores (saturação, contraste, gama, temperatura, nitidez), turbo no L2, contador de FPS, hora e bateria |
@@ -173,7 +173,12 @@ ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale 
 |---|---|
 | `GPU_FRAMESKIP=1` / `RECOMP_VBLANK_CATCHUP=1` / `RECOMP_FRAMEGEN=1` | velocidade do 3DS e 30 imagens/s nas cenas pesadas. Apague a linha para desligar |
 | `RECOMP_FRAMEGEN_STRICT=0.055` | quão incerto um quadro gerado pode ser antes de ser trocado pelo real (menor = menos distorção, menos suave) |
-| `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | limites do ritmo da geração de quadros: cai de 30 para 20 imagens/s quando o jogo passa de 46 ms por quadro e volta abaixo de 40 ms (valores padrão; maiores = fica mais tempo em 30) |
+| `RECOMP_FG_FPS=32` | limite de imagens por segundo da geração de quadros (reais + geradas). Com o jogo a 30 reais quase não gera; nas cenas pesadas completa até o limite. Valores maiores (ex.: 45) ficam mais fluidos, mas a geração usa mais CPU e tira ~2-3 quadros reais. `0` = ritmo antigo de 30/20 |
+| `RECOMP_FG_DOWN_MS=46` / `RECOMP_FG_UP_MS=40` | (só com `RECOMP_FG_FPS=0`) limites do ritmo antigo: cai de 30 para 20 imagens/s quando o jogo passa de 46 ms por quadro e volta abaixo de 40 ms |
+| `RECOMP_VBLANK_THREAD=1` | o VBlank do jogo numa thread própria: engasgos da imagem não deixam o jogo mais lento. `0` = jeito antigo |
+| `GPU_SUBMIT_LISTS=6` | listas de comandos enviadas à GPU de 6 em 6 (menos tempo no driver da Mali). `1` = uma por lista |
+| `GPU_TEX_TRUST=1` | texturas decodificadas pela CPU conferidas só quando o jogo avisa que as escreveu (não a cada quadro) |
+| `GPU_UI_WAIT_MS=12` | quanto a tela espera a GPU por uma imagem nova antes de mostrar a anterior de novo (evita a imagem parada) |
 | `GPU_SHADER_WAIT_MS=40` | quanto um desenho espera por um shader novo (compilado em segundo plano) antes de ser pulado: limita as engasgadas da primeira vez de cada efeito. `0` = espera a compilação inteira |
 | `RECOMP_DOOR_WIPE=0` | volta ao círculo original nas portas (o padrão é uma cortina preta que desce com borda suave) |
 | `RECOMP_STICK_GAIN` / `RECOMP_STICK_DEADZONE` | sensibilidade e zona morta do analógico |
@@ -184,6 +189,9 @@ ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale 
 - **Ao sair do jogo, a tela do EmulationStation fica preta:** aperte qualquer botão.
 - **O jogo fecha sozinho:** veja o fim do `log.txt`. Se aparecer `guarda_memoria`, o jogo passou de 1,5 GB de RAM e
   foi fechado para proteger o aparelho.
+- **Travadas de vários segundos e carregamentos lentos:** o jogo lê o código e os dados do cartão SD. Confira se nada
+  mais está lendo o cartão ao mesmo tempo (por exemplo, um teste `dd if=/dev/mmcblk1 ...` esquecido: `pidof dd`) e se
+  o cartão não tem erros (`dmesg | grep -i mmc`). Um cartão com setores ruins causa as mesmas travadas.
 - **O atalho não aparece:** atualize a lista de jogos ou reinicie o RG DS.
 - **O patch não se aplica (passo 2):** o 3dsrecomp precisa estar no commit `1649de2`, sem outras mudanças. Apague a
   pasta `/root/oras-rgds/3dsrecomp` e rode o passo 1 de novo.
@@ -202,8 +210,11 @@ ajustados no menu: as variáveis abaixo dão só o valor inicial, e depois vale 
      - vértices escritos direto no lote;
      - limpezas de tela anotadas, sem conferir a memória a cada quadro;
      - tradução dos programas de vértices para C++ (AOT);
-   - **pulo de quadros proporcional**, **VBlank sem perdas** e **geração de quadros** (estimativa de movimento por
-     blocos, numa thread própria) para manter a velocidade e a fluidez do 3DS;
+     - listas de comandos agrupadas num envio só à GPU; cache de texturas indexado por página e sem re-hash a cada
+       quadro; limpezas de tela sem reler a memória;
+   - **pulo de quadros proporcional**, **VBlank sem perdas numa thread própria** e **geração de quadros** (estimativa
+     de movimento por blocos, numa thread própria, com limite de imagens por segundo) para manter a velocidade e a
+     fluidez do 3DS; a tela nunca espera a GPU por muito tempo nem segurando travas que a GPU usa;
    - **menu do porte**: ajuste de cores na CPU ao enviar a imagem para a tela (curva por canal + matriz de cor 3×3 +
      nitidez leve, depois da geração de quadros), botão Home lido direto do `/dev/input` (`adc-keys-home`), turbo,
      hora e bateria (`/sys/class/power_supply`);
